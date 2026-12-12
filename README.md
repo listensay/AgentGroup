@@ -55,7 +55,7 @@ npm run build
 
 更新记录统一维护在 [`CHANGELOG.md`](CHANGELOG.md)，版本标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，最新版本放在最前。应用内置该文件，支持离线查看历史记录；GitHub Release 说明从对应版本条目提取。
 
-同步更新 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号及锁文件后，推送对应的 `vX.Y.Z` 标签。GitHub Actions 会构建 macOS（Apple Silicon、Intel）、Windows x64 和 Linux x64 安装包，并创建 Release 草稿。检查安装包后发布 Release，应用即可检测新版本，预发布版本不参与检查。
+同步更新 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号及锁文件后，推送对应的 `vX.Y.Z` 标签。GitHub Actions 会构建 macOS（Apple Silicon、Intel）、Windows x64 和 Linux x64 安装包，并创建 Release 草稿。macOS 默认执行本地 ad-hoc 签名并校验包体签名完整性；如在仓库 Secrets 中配置 Apple Developer ID 签名与公证凭据，工作流会自动启用正式签名与公证。检查安装包后发布 Release，应用即可检测新版本，预发布版本不参与检查。
 
 ## 开发入口
 
