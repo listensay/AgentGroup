@@ -1,0 +1,217 @@
+import { useRef, useState, type RefObject } from "react";
+import { Bot, ChevronRight, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
+import type { Group, Project } from "@/lib/chat";
+import { GroupMark } from "./identity";
+
+export type Page = "chat" | "members" | "settings";
+type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
+
+interface SidebarProps {
+  projects: Project[];
+  groups: Group[];
+  selected?: string;
+  page: Page;
+  onSelect: (id: string) => void;
+  onSearch: (trigger: HTMLButtonElement) => void;
+  onCreateProject: (trigger: HTMLButtonElement) => void;
+  onAddGroup: (projectId: string, trigger: HTMLButtonElement) => void;
+  onCollapseProject: (id: string, collapsed: boolean) => void;
+  onEditProject: (project: Project, trigger: HTMLButtonElement) => void;
+  onDeleteProject: (project: Project, trigger: HTMLButtonElement) => void;
+  onPin: (id: string) => void;
+  onEdit: GroupAction;
+  onDelete: GroupAction;
+  onNavigate: (page: "members" | "settings") => void;
+}
+
+interface GroupEntryProps extends Pick<SidebarProps, "onSelect" | "onPin" | "onEdit" | "onDelete"> {
+  group: Group;
+  current: boolean;
+}
+
+interface ProjectEntryProps extends Pick<SidebarProps, "selected" | "page" | "onSelect" | "onAddGroup" | "onCollapseProject" | "onEditProject" | "onDeleteProject" | "onPin" | "onEdit" | "onDelete"> {
+  project: Project;
+  groups: Group[];
+}
+
+function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: GroupEntryProps) {
+  const [contextOpen, setContextOpen] = useState(false);
+  const row = useRef<HTMLButtonElement>(null);
+  const more = useRef<HTMLButtonElement>(null);
+  const openingDialog = useRef(false);
+  const menuLabel = `${group.name}的操作`;
+  const PinIcon = group.pinnedAt ? PinOff : Pin;
+
+  function menuItems(Item: typeof DropdownMenuItem, trigger: RefObject<HTMLButtonElement | null>) {
+    function openDialog(action: GroupAction) {
+      if (!trigger.current) return;
+      openingDialog.current = true;
+      action(group, trigger.current);
+    }
+    return (
+      <>
+        <Item onSelect={() => onPin(group.id)}><PinIcon aria-hidden="true" />{group.pinnedAt ? "取消置顶" : "置顶群组"}</Item>
+        <Item onSelect={() => openDialog(onEdit)}><Pencil aria-hidden="true" />编辑群组</Item>
+        <Item variant="destructive" onSelect={() => openDialog(onDelete)}><Trash2 aria-hidden="true" />删除群组</Item>
+      </>
+    );
+  }
+
+  function onCloseAutoFocus(event: Event) {
+    if (openingDialog.current) {
+      event.preventDefault();
+      openingDialog.current = false;
+    }
+  }
+
+  return (
+    <ContextMenu open={contextOpen} modal={false} onOpenChange={(open) => {
+      if (open) row.current?.focus({ preventScroll: true });
+      setContextOpen(open);
+    }}>
+      <ContextMenuTrigger asChild>
+        <SidebarMenuItem>
+          <Button type="button" ref={row} variant="ghost" className="h-auto min-h-10 w-full min-w-0 justify-start gap-2 rounded-nav px-2 py-1 pr-10 text-body-sm font-medium aria-current:bg-accent" aria-current={current || undefined}
+            onClick={() => onSelect(group.id)}>
+            <GroupMark />
+            {group.pinnedAt != null && <Pin className="size-3.5 text-muted-foreground" role="img" aria-label="已置顶" />}
+            <span className="truncate">{group.name}</span>
+          </Button>
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" ref={more} variant="ghost" size="icon-sm" className="absolute top-1/2 right-1 size-8 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-focus-within/menu-item:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100" aria-label={menuLabel}>
+                <Ellipsis aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" collisionPadding={6} loop onCloseAutoFocus={onCloseAutoFocus}>
+              {menuItems(DropdownMenuItem, more)}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </SidebarMenuItem>
+      </ContextMenuTrigger>
+      <ContextMenuContent aria-label={menuLabel} collisionPadding={6} loop onCloseAutoFocus={onCloseAutoFocus}>
+        {menuItems(ContextMenuItem, row)}
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete }: ProjectEntryProps) {
+  const [contextOpen, setContextOpen] = useState(false);
+  const row = useRef<HTMLButtonElement>(null);
+  const openingDialog = useRef(false);
+  const expanded = !project.collapsed;
+  const menuLabel = `${project.name}的操作`;
+
+  function openDialog(action: (project: Project, trigger: HTMLButtonElement) => void) {
+    if (!row.current) return;
+    openingDialog.current = true;
+    action(project, row.current);
+  }
+
+  function onCloseAutoFocus(event: Event) {
+    if (openingDialog.current) {
+      event.preventDefault();
+      openingDialog.current = false;
+    }
+  }
+
+  return (
+    <ContextMenu open={contextOpen} modal={false} onOpenChange={(open) => {
+      if (open) row.current?.focus({ preventScroll: true });
+      setContextOpen(open);
+    }}>
+      <SidebarMenuItem className="mb-0.5">
+        <Collapsible open={expanded} onOpenChange={(open) => onCollapseProject(project.id, !open)}>
+          <ContextMenuTrigger asChild>
+            <div className="group/project grid grid-cols-[minmax(0,1fr)_auto] items-center">
+              <CollapsibleTrigger asChild>
+                <Button type="button" ref={row} variant="ghost" className="group/folder h-10 min-w-0 justify-start gap-2 rounded-nav px-2 py-1 text-left text-body-sm" data-project-id={project.id}
+                  aria-label={`${expanded ? "收起" : "展开"}项目 ${project.name}`}>
+                  <ChevronRight aria-hidden="true" className="size-3.5 transition-transform group-data-[state=open]/folder:rotate-90" />
+                  <Folder aria-hidden="true" />
+                  <strong className="truncate font-medium">{project.name}</strong>
+                </Button>
+              </CollapsibleTrigger>
+              <Button type="button" variant="ghost" size="icon-sm" className="size-8 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 pointer-coarse:opacity-100" aria-label={`在${project.name}中新建群组`}
+                onClick={(event) => onAddGroup(project.id, event.currentTarget)}><Plus aria-hidden="true" /></Button>
+            </div>
+          </ContextMenuTrigger>
+          <CollapsibleContent>
+            <SidebarMenu className="my-1 ml-5 w-auto gap-1 border-l border-separator pl-1">
+              {groups.map((group) => (
+                <GroupEntry key={group.id} group={group}
+                  current={page === "chat" && selected === group.id} onSelect={onSelect} onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
+              ))}
+            </SidebarMenu>
+          </CollapsibleContent>
+        </Collapsible>
+      </SidebarMenuItem>
+      <ContextMenuContent aria-label={menuLabel} collisionPadding={6} loop onCloseAutoFocus={onCloseAutoFocus}>
+        <ContextMenuItem onSelect={() => openDialog(onEditProject)}><Pencil aria-hidden="true" />编辑项目</ContextMenuItem>
+        <ContextMenuItem variant="destructive" onSelect={() => openDialog(onDeleteProject)}><Trash2 aria-hidden="true" />删除项目</ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+export function Sidebar({ projects, groups, selected, page, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <SidebarHeader className="gap-0 p-0">
+        <div className="flex min-h-[72px] items-center justify-between gap-2 px-4 in-data-[navigation=sheet]:pr-14">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="grid size-7 place-items-center rounded-sm bg-deep-iris text-white [&>svg]:size-[18px]"><MessagesSquare aria-hidden="true" /></span>
+            <span className="font-display text-subheading font-medium">AgentGroup</span>
+          </div>
+          <Button type="button" variant="ghost" size="icon-sm"
+            aria-label="搜索项目或群组" title="搜索项目或群组" aria-haspopup="dialog"
+            onClick={(event) => onSearch(event.currentTarget)}>
+            <Search aria-hidden="true" />
+          </Button>
+        </div>
+        <div className="mx-4 mt-2 flex min-h-9 items-center justify-between gap-2 pl-2">
+          <h2 className="font-sans text-body-sm font-semibold">项目</h2>
+          <Button type="button" variant="ghost" size="icon-sm" aria-label="新建项目"
+            onClick={(event) => onCreateProject(event.currentTarget)}><Plus aria-hidden="true" /></Button>
+        </div>
+      </SidebarHeader>
+      <SidebarContent className="gap-0 overflow-hidden">
+        <ScrollArea className="min-h-0 flex-1">
+          <nav className="px-3 pt-1 pb-4" aria-label="项目">
+            <SidebarMenu>
+              {projects.map((project) => (
+                <ProjectEntry key={project.id} project={project} groups={groups.filter((group) => group.projectId === project.id)}
+                  selected={selected} page={page} onSelect={onSelect} onAddGroup={onAddGroup} onCollapseProject={onCollapseProject}
+                  onEditProject={onEditProject} onDeleteProject={onDeleteProject} onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
+              ))}
+            </SidebarMenu>
+            {!projects.length && <Empty className="p-3 md:p-3"><EmptyDescription>暂无项目</EmptyDescription></Empty>}
+          </nav>
+        </ScrollArea>
+      </SidebarContent>
+      <SidebarFooter className="shrink-0 border-t border-separator p-3">
+        <nav aria-label="应用导航">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav aria-[current=page]:bg-accent" aria-current={page === "members" ? "page" : undefined}
+                onClick={() => onNavigate("members")}><Bot aria-hidden="true" />AI 成员</Button>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav aria-[current=page]:bg-accent" aria-current={page === "settings" ? "page" : undefined}
+                onClick={() => onNavigate("settings")}><Settings aria-hidden="true" />设置</Button>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </nav>
+      </SidebarFooter>
+    </div>
+  );
+}

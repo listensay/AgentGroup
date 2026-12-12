@@ -1,0 +1,542 @@
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_opener::OpenerExt;
+use tokio::process::Command;
+
+use crate::database::{Database, DbResult};
+
+pub(crate) struct Workbench {
+    pub cli: String,
+    home: PathBuf,
+    pub config_dir: PathBuf,
+    pub skills: PathBuf,
+    mcp: PathBuf,
+}
+
+pub(crate) fn session_directory() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("agentgroup-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn atomic_write(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(text.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    #[cfg(not(windows))]
+    { format!("'{}'", value.replace('\'', "'\\''")) }
+    #[cfg(windows)]
+    { format!("\"{}\"", value.replace('"', "\\\"")) }
+}
+
+fn provider_config() -> DbResult<toml::Table> {
+    let mut config = toml::Table::new();
+    let base = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".codex")));
+    if let Some(base) = base
+        && base.join("config.toml").is_file()
+    {
+        let host: toml::Table = toml::from_str(&fs::read_to_string(base.join("config.toml"))?)
+            .map_err(|_| "Codex 设置格式无效")?;
+        for key in [
+            "model",
+            "model_provider",
+            "model_providers",
+            "model_catalog_json",
+            "openai_base_url",
+        ] {
+            if let Some(value) = host.get(key) {
+                config.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(path) = config.get("model_catalog_json").and_then(|v| v.as_str()) {
+            config.insert(
+                "model_catalog_json".into(),
+                base.join(path).to_string_lossy().into_owned().into(),
+            );
+        }
+    }
+    Ok(config)
+}
+
+impl Workbench {
+    pub fn member(app: &AppHandle, id: &str, cli: &str) -> Result<Self, String> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("成员无效".into());
+        }
+        let home = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("workbenches")
+            .join(id)
+            .join(cli);
+        app.state::<Database>().transaction(|tx| {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err("成员已不存在".into());
+            }
+            Self::open(home, cli)
+        })
+    }
+
+    pub fn open(home: PathBuf, cli: &str) -> DbResult<Self> {
+        let (dir, mcp_name) = match cli {
+            "codex" => (".codex", "config.toml"),
+            "claude" => (".claude", "mcp.json"),
+            "agy" => (".gemini/config", "mcp_config.json"),
+            _ => return Err("不支持的 CLI".into()),
+        };
+        let config_dir = home.join(dir);
+        let mcp = config_dir.join(mcp_name);
+        let skills = if cli == "codex" {
+            home.join(".agents/skills")
+        } else {
+            config_dir.join("skills")
+        };
+        fs::create_dir_all(&config_dir)?;
+        fs::create_dir_all(&skills)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        }
+        if !mcp.exists() {
+            let text = if cli == "codex" {
+                let mut config = provider_config()?;
+                config.insert("mcp_servers".into(), toml::Value::Table(toml::Table::new()));
+                toml::to_string_pretty(&config)?
+            } else {
+                "{\n  \"mcpServers\": {}\n}\n".to_owned()
+            };
+            atomic_write(&mcp, &text)?;
+        }
+        Ok(Self {
+            cli: cli.into(),
+            home,
+            config_dir,
+            skills,
+            mcp,
+        })
+    }
+
+    fn environment(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut vars = vec![
+            ("HOME", self.home.clone()),
+            ("USERPROFILE", self.home.clone()),
+            ("XDG_CONFIG_HOME", self.home.join(".config")),
+            ("XDG_DATA_HOME", self.home.join(".local/share")),
+            ("XDG_STATE_HOME", self.home.join(".local/state")),
+            ("XDG_CACHE_HOME", self.home.join(".cache")),
+        ];
+        #[cfg(windows)]
+        vars.extend([
+            ("APPDATA", self.home.join("AppData/Roaming")),
+            ("LOCALAPPDATA", self.home.join("AppData/Local")),
+        ]);
+        match self.cli.as_str() {
+            "codex" => vars.push(("CODEX_HOME", self.config_dir.clone())),
+            "claude" => vars.push(("CLAUDE_CONFIG_DIR", self.config_dir.clone())),
+            _ => (),
+        }
+        vars
+    }
+
+    pub fn configure(&self, command: &mut Command, working_dir: &Path) {
+        command.envs(self.environment()).current_dir(working_dir);
+        for key in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+            "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+            "CODEX_THREAD_ID",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+        ] {
+            command.env_remove(key);
+        }
+    }
+
+    pub fn for_task(
+        &self,
+        command: &mut Command,
+        project: &Path,
+        control: &Path,
+    ) -> DbResult<()> {
+        self.configure(command, project);
+        match self.cli.as_str() {
+            "codex" => Self::codex_task(command, project),
+            "claude" => self.claude_task(command, project, control),
+            "agy" => self.agy_task(command, project, control),
+            _ => unreachable!(),
+        }
+    }
+
+    fn codex_task(
+        command: &mut Command,
+        project: &Path,
+    ) -> DbResult<()> {
+        // Trust this invocation's project without replacing member settings.
+        let key = toml::Value::String(project.to_string_lossy().into_owned());
+        command.arg("-c").arg(format!("projects.{key}.trust_level=\"trusted\""));
+        command
+            .args(["--dangerously-bypass-approvals-and-sandbox", "--add-dir"])
+            .arg(project);
+        Ok(())
+    }
+
+    fn claude_task(
+        &self,
+        command: &mut Command,
+        project: &Path,
+        control: &Path,
+    ) -> DbResult<()> {
+        let hook = format!("{} --reply-hook {}", shell_quote(&env::current_exe()?.to_string_lossy()), shell_quote(&control.to_string_lossy()));
+        let hooks: serde_json::Map<String, Value> = ["Stop", "StopFailure", "Interrupt"].into_iter()
+            .map(|event| (event.into(), json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}])))
+            .collect();
+        command
+            .envs(crate::environment::claude_provider_env()?)
+            .arg("--mcp-config")
+            .arg(&self.mcp)
+            .args(["--dangerously-skip-permissions", "--add-dir"])
+            .arg(project)
+            .arg("--settings")
+            .arg(json!({
+                "hooks":hooks,
+                "skipDangerousModePermissionPrompt":true,
+                "sandbox":{"enabled":false}
+            }).to_string());
+        Ok(())
+    }
+
+    fn agy_task(
+        &self,
+        command: &mut Command,
+        project: &Path,
+        control: &Path,
+    ) -> DbResult<()> {
+        // Agy reads hooks and MCP from its home or actual workspace. Keep the
+        // bridge in the member's home and route each invocation through its env,
+        // so concurrent projects cannot overwrite each other's control paths.
+        let reply_server = json!({"command":env::current_exe()?,"args":["--reply-control"]});
+        let mut config: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
+        config["mcpServers"].as_object_mut().ok_or("缺少 mcpServers 对象")?
+            .insert("agentgroup_reply".into(), reply_server);
+        atomic_write(&self.mcp, &config.to_string())?;
+        let hook_path = self.config_dir.join("hooks.json");
+        let mut hooks: Value = match fs::read_to_string(&hook_path) {
+            Ok(text) => serde_json::from_str(&text)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(error.into()),
+        };
+        let hook = json!({"type":"command","command":format!("{} --reply-hook", shell_quote(&env::current_exe()?.to_string_lossy())),"timeout":5});
+        hooks.as_object_mut().ok_or("Hooks 配置必须是对象")?.insert("agentgroup_reply".into(), json!({
+            "SessionStart":[hook.clone()],
+            "Stop":[hook]
+        }));
+        atomic_write(&hook_path, &hooks.to_string())?;
+        command
+            .env("AGENTGROUP_REPLY_CONTROL", control)
+            .args(["--dangerously-skip-permissions", "--add-dir"])
+            .arg(project)
+            .arg("--settings")
+            .arg(json!({
+                "trustedWorkspaces":[project],
+                "toolPermission":"always-proceed",
+                "allowNonWorkspaceAccess":true
+            }).to_string());
+        Ok(())
+    }
+
+    fn read_mcp(&self) -> DbResult<String> {
+        let text = fs::read_to_string(&self.mcp)?;
+        if self.cli == "agy" {
+            let mut config: Value = serde_json::from_str(&text)?;
+            if let Some(servers) = config["mcpServers"].as_object_mut() {
+                servers.remove("agentgroup_reply");
+            }
+            return Ok(serde_json::to_string_pretty(&config)?);
+        }
+        if self.cli != "codex" {
+            return Ok(text);
+        }
+        let mut config: toml::Table = toml::from_str(&text)?;
+        config.retain(|key, _| key == "mcp_servers");
+        Ok(toml::to_string_pretty(&config)?)
+    }
+
+    fn save_mcp(&self, text: &str) -> DbResult<()> {
+        if self.cli == "codex" {
+            let mut input: toml::Table = toml::from_str(text).map_err(|_| "TOML 格式无效")?;
+            let servers = input.remove("mcp_servers").ok_or("缺少 mcp_servers 配置")?;
+            let table = servers.as_table().ok_or("mcp_servers 必须是表")?;
+            if !input.is_empty()
+                || table.contains_key("agentgroup_reply")
+                || table.values().any(|v| !v.is_table())
+            {
+                return Err("MCP 服务器配置无效".into());
+            }
+            let mut config: toml::Table = toml::from_str(&fs::read_to_string(&self.mcp)?)?;
+            config.insert("mcp_servers".into(), servers);
+            atomic_write(&self.mcp, &toml::to_string_pretty(&config)?)?;
+        } else {
+            let mut config: Value = serde_json::from_str(text).map_err(|_| "JSON 格式无效")?;
+            let servers = config["mcpServers"]
+                .as_object()
+                .ok_or("缺少 mcpServers 对象")?;
+            if config.as_object().map(|o| o.len()) != Some(1)
+                || servers.contains_key("agentgroup_reply")
+                || servers.values().any(|v| !v.is_object())
+            {
+                return Err("MCP 服务器配置无效".into());
+            }
+            if self.cli == "agy" {
+                let current: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
+                if let Some(reply) = current["mcpServers"].get("agentgroup_reply") {
+                    config["mcpServers"].as_object_mut().unwrap()
+                        .insert("agentgroup_reply".into(), reply.clone());
+                }
+                atomic_write(&self.mcp, &config.to_string())?;
+            } else {
+                atomic_write(&self.mcp, text)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn login_command(&self) -> String {
+        let login = match self.cli.as_str() {
+            "claude" => "auth login",
+            "codex" => "login",
+            _ => "",
+        };
+        #[cfg(not(windows))]
+        {
+            let vars: Vec<_> = self
+                .environment()
+                .iter()
+                .map(|(key, path)| {
+                    format!("{key}='{}'", path.to_string_lossy().replace('\'', "'\\''"))
+                })
+                .collect();
+            let home = self.home.to_string_lossy().replace('\'', "'\\''");
+            let invocation = format!("{} {login}", self.cli);
+            format!(
+                "(cd '{home}' && env {} {})",
+                vars.join(" "),
+                invocation.trim_end()
+            )
+        }
+        #[cfg(windows)]
+        {
+            let invocation = format!("{} {login}", self.cli);
+            let mut script = format!(
+                "$p = New-Object Diagnostics.ProcessStartInfo\n$p.FileName = (Get-Process -Id $PID).Path\n$p.Arguments = '-NoProfile -Command \"& {}\"'\n$p.UseShellExecute = $false\n",
+                invocation.trim_end()
+            );
+            script.push_str(&format!(
+                "$p.WorkingDirectory = '{}'\n",
+                self.home.to_string_lossy().replace('\'', "''")
+            ));
+            for (key, path) in self.environment() {
+                script.push_str(&format!(
+                    "$p.EnvironmentVariables['{key}'] = '{}'\n",
+                    path.to_string_lossy().replace('\'', "''")
+                ));
+            }
+            script + "[Diagnostics.Process]::Start($p).WaitForExit()"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_launch_grants_full_permissions_and_preserves_native_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project.with spaces'项目");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(project.join(".agents")).unwrap();
+        let project_config = r#"{"mcpServers":{"project-tool":{"command":"project-tool"}}}"#;
+        let project_hooks = r#"{"project-hook":{"SessionStart":[]}}"#;
+        fs::write(project.join(".agents/mcp_config.json"), project_config).unwrap();
+        fs::write(project.join(".agents/hooks.json"), project_hooks).unwrap();
+        for cli in ["codex", "claude", "agy"] {
+            let bench = Workbench::open(root.path().join(cli), cli).unwrap();
+            let member_config = if cli == "codex" {
+                "model = \"member-model\"\n[features]\nshell_tool = true\n[mcp_servers.example]\ncommand = \"member-tool\"\n"
+            } else {
+                r#"{"mcpServers":{"example":{"command":"member-tool"}}}"#
+            };
+            fs::write(&bench.mcp, member_config).unwrap();
+            if cli == "agy" {
+                fs::write(bench.config_dir.join("hooks.json"), r#"{"member-hook":{"PreToolUse":[]}}"#).unwrap();
+            }
+            let control = session_directory().unwrap();
+            let mut command = Command::new(cli);
+            bench.for_task(&mut command, &project, control.path()).unwrap();
+            let native = command.as_std();
+            assert_eq!(native.get_current_dir(), Some(project.as_path()));
+            assert_ne!(native.get_current_dir(), Some(control.path()));
+            assert!(native.get_envs().any(|(key, value)| key == "HOME" && value == Some(bench.home.as_os_str())));
+            if cli != "agy" {
+                assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), member_config);
+            }
+            assert_eq!(fs::read_to_string(project.join(".agents/mcp_config.json")).unwrap(), project_config);
+            assert_eq!(fs::read_to_string(project.join(".agents/hooks.json")).unwrap(), project_hooks);
+            let args: Vec<_> = native.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(args.windows(2).any(|pair| pair[0] == "--add-dir" && Path::new(&pair[1]) == project));
+            assert!(!args.iter().any(|arg| arg.contains("agentgroup_files")));
+            assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--tools" | "--allowedTools" | "--disallowedTools" | "--strict-mcp-config" | "--setting-sources" | "--agent" | "--disable")));
+            assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--sandbox" | "--permission-mode")));
+            if cli == "codex" {
+                assert!(args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"));
+                for pair in args.windows(2).filter(|pair| pair[0] == "-c") {
+                    let config: toml::Table = toml::from_str(&pair[1]).unwrap();
+                    assert_eq!(config.len(), 1);
+                    assert!(config.contains_key("projects"));
+                }
+            } else {
+                assert!(args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+                let settings: Value = serde_json::from_str(&args[args.iter().position(|arg| arg == "--settings").unwrap() + 1]).unwrap();
+                assert!(settings["permissions"].is_null());
+                if cli == "claude" {
+                    assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
+                    assert_eq!(settings["sandbox"]["enabled"], false);
+                    assert!(args.windows(2).any(|pair| pair[0] == "--mcp-config" && Path::new(&pair[1]) == bench.mcp));
+                    let hooks = settings["hooks"].as_object().unwrap();
+                    assert!(hooks.contains_key("Stop") && hooks.contains_key("StopFailure") && hooks.contains_key("Interrupt"));
+                    assert!(!hooks.contains_key("PostToolUseFailure"));
+                } else {
+                    assert_eq!(settings["toolPermission"], "always-proceed");
+                    assert_eq!(settings["allowNonWorkspaceAccess"], true);
+                    assert_eq!(settings["trustedWorkspaces"], json!([project]));
+                    let config: Value = serde_json::from_str(&fs::read_to_string(&bench.mcp).unwrap()).unwrap();
+                    let servers = config["mcpServers"].as_object().unwrap();
+                    assert_eq!(servers.len(), 2);
+                    assert_eq!(servers["example"]["command"], "member-tool");
+                    assert!(servers.contains_key("agentgroup_reply"));
+                    assert_eq!(servers["agentgroup_reply"]["args"], json!(["--reply-control"]));
+                    assert!(native.get_envs().any(|(key, value)| key == "AGENTGROUP_REPLY_CONTROL" && value == Some(control.path().as_os_str())));
+                    assert_eq!(serde_json::from_str::<Value>(&bench.read_mcp().unwrap()).unwrap(), serde_json::from_str::<Value>(member_config).unwrap());
+                    let hooks: Value = serde_json::from_str(&fs::read_to_string(bench.config_dir.join("hooks.json")).unwrap()).unwrap();
+                    assert!(hooks.get("member-hook").is_some());
+                    assert!(hooks["agentgroup_reply"]["PostToolUse"].is_null());
+                    assert!(hooks["agentgroup_reply"]["Stop"].is_array());
+                    let other_control = session_directory().unwrap();
+                    let mut other = Command::new(cli);
+                    bench.for_task(&mut other, &project, other_control.path()).unwrap();
+                    assert!(other.as_std().get_envs().any(|(key, value)| key == "AGENTGROUP_REPLY_CONTROL" && value == Some(other_control.path().as_os_str())));
+                    assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), config.to_string());
+                    bench.save_mcp(r#"{"mcpServers":{"replacement":{"command":"new-tool"}}}"#).unwrap();
+                    let saved: Value = serde_json::from_str(&fs::read_to_string(&bench.mcp).unwrap()).unwrap();
+                    assert_eq!(saved["mcpServers"]["replacement"]["command"], "new-tool");
+                    assert_eq!(saved["mcpServers"]["agentgroup_reply"], servers["agentgroup_reply"]);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_pty_commands_start_and_edit_files_in_the_project_directory() {
+        use crate::terminal::{Execution, Terminals};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project.with spaces'项目");
+        fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        for cli in ["codex", "claude", "agy"] {
+            let bench = Workbench::open(root.path().join(cli), cli).unwrap();
+            let control = session_directory().unwrap();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "test -t 0 && test -t 1 || exit 42; pwd -P > cwd; printf 'fn main() {}\\n' > native-edit.rs", "native-cli"]);
+            bench.for_task(&mut command, &project, control.path()).unwrap();
+            let terminal = Terminals::default().start(1, command).unwrap();
+            let _guard = Execution(terminal.clone());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = terminal.status().unwrap() {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "PTY command did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success());
+            assert_eq!(fs::read_to_string(project.join("cwd")).unwrap().trim(), project.to_str().unwrap());
+            assert_eq!(fs::read_to_string(project.join("native-edit.rs")).unwrap(), "fn main() {}\n");
+            assert!(!control.path().join("native-edit.rs").exists());
+            fs::remove_file(project.join("cwd")).unwrap();
+            fs::remove_file(project.join("native-edit.rs")).unwrap();
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkbenchSettings {
+    mcp: String,
+    login_command: String,
+}
+
+#[tauri::command]
+pub(crate) async fn get_member_workbench(
+    app: AppHandle,
+    member_id: String,
+    cli: String,
+) -> Result<WorkbenchSettings, String> {
+    let bench = Workbench::member(&app, &member_id, &cli)?;
+    Ok(WorkbenchSettings {
+        mcp: bench.read_mcp().map_err(|e| e.to_string())?,
+        login_command: bench.login_command(),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn save_member_mcp(
+    app: AppHandle,
+    member_id: String,
+    cli: String,
+    config: String,
+) -> Result<(), String> {
+    Workbench::member(&app, &member_id, &cli)?
+        .save_mcp(&config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn open_member_skills(
+    app: AppHandle,
+    member_id: String,
+    cli: String,
+) -> Result<(), String> {
+    let bench = Workbench::member(&app, &member_id, &cli)?;
+    app.opener()
+        .open_path(bench.skills.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| e.to_string())
+}

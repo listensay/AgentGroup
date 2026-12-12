@@ -1,0 +1,202 @@
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { FolderOpen, X } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
+import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { agentsByName, type AgentCatalog, type AgentId, type Group, type MemberRole, type Project } from "@/lib/chat";
+import { MemberIdentity } from "./identity";
+
+export function usePendingAction() {
+  const lock = useRef(false);
+  const [busy, setBusy] = useState(false);
+  async function run(action: () => Promise<unknown>) {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    try { await action(); } finally { lock.current = false; setBusy(false); }
+  }
+  return { busy, run };
+}
+
+export function useDialogState<T extends { type: string }>() {
+  const [dialog, setDialog] = useState<(T & { open: boolean }) | null>(null);
+
+  function showDialog(next: T) {
+    setDialog({ ...next, open: true });
+  }
+
+  // Keep the target and form mounted until Radix finishes the exit animation.
+  function closeDialog(type?: T["type"]) {
+    setDialog((current) => current === dialog && current?.open && (type === undefined || current.type === type)
+      ? { ...current, open: false }
+      : current);
+  }
+
+  return { dialog, showDialog, closeDialog };
+}
+
+interface DialogProps {
+  open: boolean;
+  title: string;
+  onDismiss: () => void;
+  onCloseAutoFocus: (event: Event) => void;
+  children: ReactNode;
+}
+
+export function FormDialog({ open, title, onDismiss, onCloseAutoFocus, children }: DialogProps) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onDismiss(); }}>
+      <DialogContent inert={!open} aria-describedby={undefined} onCloseAutoFocus={onCloseAutoFocus}>
+        <DialogHeader><DialogTitle className="text-heading-sm">{title}</DialogTitle></DialogHeader>
+        {children}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function DeleteDialog({ open, title, children, onConfirm, onDismiss, onCloseAutoFocus }: DialogProps & {
+  onConfirm: () => Promise<void>;
+}) {
+  const { busy, run } = usePendingAction();
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => { if (!next) onDismiss(); }}>
+      <AlertDialogContent inert={!open} onCloseAutoFocus={onCloseAutoFocus} onBackdropClick={onDismiss}>
+        <DialogHeader><AlertDialogTitle className="text-heading-sm">{title}</AlertDialogTitle></DialogHeader>
+        <AlertDialogDescription className="wrap-anywhere">{children}</AlertDialogDescription>
+        <Button type="button" variant="ghost" size="icon-sm" className="absolute right-3 top-4" aria-label="关闭" onClick={onDismiss}>
+          <X aria-hidden="true" />
+        </Button>
+        <DialogFooter>
+          <AlertDialogCancel size="sm">取消</AlertDialogCancel>
+          <AlertDialogAction size="sm" variant="destructive" disabled={busy} onClick={(event) => { event.preventDefault(); void run(onConfirm); }}>删除</AlertDialogAction>
+        </DialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+export type ProjectFields = Pick<Project, "name" | "path">;
+
+export function ProjectForm({ project, onSave }: {
+  project?: Project;
+  onSave: (fields: ProjectFields) => Promise<void>;
+}) {
+  const formId = useId();
+  const [path, setPath] = useState(project?.path ?? "");
+  const { busy, run } = usePendingAction();
+  const [error, setError] = useState("");
+  const projectName = directoryName(path);
+  const canSave = projectName.length > 0;
+
+  async function chooseDirectory() {
+    try {
+      const selected = await open({ directory: true, multiple: false, title: "选择项目目录" });
+      if (typeof selected === "string") { setPath(selected); setError(""); }
+    } catch (cause) { setError(String(cause)); }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (canSave) void run(() => onSave({ name: projectName, path: path.trim() }));
+  }
+
+  return (
+    <form className="grid min-w-0 gap-4" onSubmit={submit}>
+      <Field>
+        <FieldLabel htmlFor={`${formId}-path`}>项目目录</FieldLabel>
+        <div className="flex min-w-0 items-center gap-2">
+          <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-path`} value={path} onChange={(event) => setPath(event.target.value)} placeholder="项目目录路径" required />
+          <Button type="button" variant="outline" size="sm" onClick={() => void chooseDirectory()}><FolderOpen aria-hidden="true" />选择目录</Button>
+        </div>
+        {error && <p role="alert" className="text-body-sm text-destructive">{error}</p>}
+      </Field>
+      <DialogFooter>
+        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
+        <Button type="submit" size="sm" disabled={busy || !canSave}>{project ? "保存" : "创建项目"}</Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+function directoryName(path: string) {
+  const value = path.trim();
+  if (!value) return "";
+  const normalized = value.replace(/[\\/]+$/, "");
+  if (!normalized) return value.startsWith("\\") ? "\\" : "/";
+  return normalized.split(/[\\/]/).at(-1) ?? "";
+}
+
+export type GroupFields = Pick<Group, "name" | "topic" | "members">;
+
+export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
+  group?: Group;
+  agents: AgentCatalog;
+  roles: MemberRole[];
+  onSave: (fields: GroupFields) => Promise<void>;
+  onOpenMembers: () => void;
+}) {
+  const formId = useId();
+  const available = agentsByName(agents).filter(([id]) => id !== "assistant");
+  const { busy, run } = usePendingAction();
+  const [name, setName] = useState(group?.name ?? "");
+  const [topic, setTopic] = useState(group?.topic ?? "");
+  const [members, setMembers] = useState<AgentId[]>(() => {
+    if (group) return group.members.filter((id) => id !== "assistant");
+    const defaults = roles.map(({ id }) => id).filter((id) => id !== "assistant" && agents[id]);
+    return defaults.length ? defaults : available.map(([id]) => id);
+  });
+  const canSave = (group ? name : topic).trim().length > 0;
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (canSave) void run(() => onSave({ name: (group ? name : topic).trim(), topic: topic.trim(), members }));
+  }
+
+  return (
+    <form className="grid min-w-0 gap-4" onSubmit={submit}>
+      {group && (
+        <Field>
+          <FieldLabel htmlFor={`${formId}-name`}>群组名称</FieldLabel>
+          <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-name`} value={name} onChange={(event) => setName(event.target.value)} placeholder="群组名称" maxLength={40} required />
+        </Field>
+      )}
+      <Field>
+        <FieldLabel htmlFor={`${formId}-topic`}>群组需求</FieldLabel>
+        <Textarea className="px-3 py-2 text-body-sm" id={`${formId}-topic`} rows={3} value={topic} onChange={(event) => setTopic(event.target.value)} placeholder="需求描述" maxLength={1000} required={!group} />
+      </Field>
+      {group && <FieldSet>
+        <FieldLegend variant="label">AI 成员</FieldLegend>
+        <FieldGroup className="gap-1 p-0.5">
+          {available.map(([id, agent]) => (
+            <FieldLabel key={id} htmlFor={`${formId}-${id}`} className="flex w-full cursor-pointer items-center gap-3 rounded-nav border border-separator px-3 py-2 hover:bg-secondary">
+              <MemberIdentity name={agent.name} role={agent.role} />
+              <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} className="ml-auto"
+                onCheckedChange={(checked) => setMembers((previous) =>
+                  checked === true ? [...previous, id] : previous.filter((member) => member !== id),
+                )} />
+            </FieldLabel>
+          ))}
+          {!available.length && (
+            <Empty className="flex-row justify-between p-0 md:p-0">
+              <EmptyDescription>暂无 AI 成员</EmptyDescription>
+              <Button type="button" variant="outline" size="sm" onClick={onOpenMembers}>管理成员</Button>
+            </Empty>
+          )}
+        </FieldGroup>
+      </FieldSet>}
+      <DialogFooter>
+        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
+        <Button type="submit" size="sm" disabled={busy || !canSave}>{group ? "保存" : "创建群组"}</Button>
+      </DialogFooter>
+    </form>
+  );
+}

@@ -1,0 +1,346 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme {
+  --color-deep-iris: #4d3e78;
+  --color-amethyst: #6956a8;
+  --color-iris-glow: #745fbb;
+  --color-lilac-mist: #f3ecf7;
+  --color-licheno: #e9f3e7;
+  --color-apricot-wash: #feede0;
+  --color-rose-quartz: #ffdce8;
+  --color-sky-tint: #ccdcf8;
+  --color-lavender-veil: #eadff8;
+  --color-orchid-pink: #a54b7a;
+  --color-tangerine: #b74d1a;
+  --color-forest-fern: #1f7a57;
+  --color-cobalt: #3c699b;
+  --color-peacock: #058380;
+  --color-periwinkle: #4780bc;
+  --color-plum: #803218;
+  --color-crimson: #a53c3a;
+  --color-vermilion: #e14f4c;
+  --color-pure: #ffffff;
+
+  /* Use installed typefaces with serif and Chinese fallbacks, without network requests. */
+  --font-reckless: "Reckless", "Lora", "Source Serif Pro", "Iowan Old Style",
+    "Palatino Linotype", "Noto Serif SC", "Songti SC", serif;
+  --font-roobert: "Roobert", "Inter", "DM Sans", -apple-system,
+    BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+
+  /* Captions stay at 12px; form controls and body copy stay at 14px or above. */
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1.4;
+  --text-eyebrow: 0.75rem;
+  --text-eyebrow--line-height: 1.4;
+  --text-eyebrow--letter-spacing: 0.06em;
+  --text-body-sm: 0.875rem;
+  --text-body-sm--line-height: 1.4;
+  --text-body: 1rem;
+  --text-body--line-height: 1.4;
+  --text-subheading: 1.25rem;
+  --text-subheading--line-height: 1.2;
+  --text-subheading--letter-spacing: -0.02em;
+  --text-heading-sm: 1.5rem;
+  --text-heading-sm--line-height: 1.2;
+  --text-heading-sm--letter-spacing: -0.015em;
+  --text-heading: 1.75rem;
+  --text-heading--line-height: 1.2;
+  --text-heading--letter-spacing: -0.015em;
+  --text-heading-lg: 3.25rem;
+  --text-heading-lg--line-height: 1.05;
+  --text-heading-lg--letter-spacing: -0.02em;
+  --text-display: clamp(2.875rem, 6vw + 1rem, 4.5rem);
+  --text-display--line-height: 0.98;
+  --text-display--letter-spacing: -0.03em;
+
+  --spacing-section: 5rem;
+  --spacing-inset: clamp(1rem, 2.6vw, 2.75rem);
+  --spacing-card: 1.5rem;
+  --spacing-element: 1.5rem;
+  --container-page: 75rem;
+
+  --radius-nav: 7px;
+  --radius-tags: 7px;
+  --radius-cards: 14px;
+  --radius-buttons: 14px;
+  --radius-pills: 9999px;
+
+  /* Surfaces and borders provide depth, including in newly added shadcn components. */
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+}
+
+@theme inline {
+  --font-sans: var(--font-roobert);
+  --font-display: var(--font-reckless);
+  --radius-sm: var(--radius-tags);
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius);
+  --radius-xl: var(--radius);
+  --radius-2xl: calc(var(--radius) * 1.5);
+  --radius-3xl: calc(var(--radius) * 2);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-separator: var(--separator);
+  --color-input-surface: var(--input-surface);
+  --color-specimen-pink: var(--specimen-pink);
+  --color-specimen-pink-border: var(--specimen-pink-border);
+  --color-specimen-orange: var(--specimen-orange);
+  --color-specimen-orange-border: var(--specimen-orange-border);
+  --color-specimen-green: var(--specimen-green);
+  --color-specimen-green-border: var(--specimen-green-border);
+  --color-specimen-blue: var(--specimen-blue);
+  --color-specimen-blue-border: var(--specimen-blue-border);
+  --color-specimen-teal: var(--specimen-teal);
+  --color-specimen-teal-border: var(--specimen-teal-border);
+  --color-specimen-purple: var(--specimen-purple);
+  --color-specimen-purple-border: var(--specimen-purple-border);
+  --color-chat-foreground: var(--chat-foreground);
+  --color-chat-muted: var(--chat-muted);
+  --color-chat-code-bg: var(--chat-code-bg);
+}
+
+:root {
+  font-family: var(--font-sans);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Show focus outlines for keyboard navigation after menus and dialogs restore focus. */
+:root[data-pointer-input] :focus {
+  outline: none;
+}
+
+:root {
+  color-scheme: light;
+  --radius: 14px;
+  --background: var(--color-zinc-100);
+  --foreground: var(--color-deep-iris);
+  --card: var(--color-pure);
+  --card-foreground: var(--color-deep-iris);
+  --popover: var(--color-pure);
+  --popover-foreground: var(--color-deep-iris);
+  --primary: var(--color-iris-glow);
+  --primary-foreground: var(--color-pure);
+  --secondary: var(--color-lilac-mist);
+  --secondary-foreground: var(--color-deep-iris);
+  --muted: var(--color-lilac-mist);
+  --muted-foreground: var(--color-amethyst);
+  --accent: var(--color-lavender-veil);
+  --accent-foreground: var(--color-deep-iris);
+  /* Error semantics are separate from the decorative Crimson and Vermilion tokens. */
+  --destructive: #982344;
+  --border: var(--color-deep-iris);
+  --input: var(--color-amethyst);
+  --input-surface: var(--color-pure);
+  --ring: var(--color-iris-glow);
+  --separator: var(--color-lavender-veil);
+  --chart-1: var(--color-amethyst);
+  --chart-2: var(--color-orchid-pink);
+  --chart-3: var(--color-forest-fern);
+  --chart-4: var(--color-cobalt);
+  --chart-5: var(--color-tangerine);
+  --sidebar: var(--color-zinc-200);
+  --sidebar-foreground: var(--color-deep-iris);
+  --sidebar-primary: var(--color-iris-glow);
+  --sidebar-primary-foreground: var(--color-pure);
+  --sidebar-accent: var(--color-lavender-veil);
+  --sidebar-accent-foreground: var(--color-deep-iris);
+  --sidebar-border: var(--color-lavender-veil);
+  --sidebar-ring: var(--color-iris-glow);
+  --specimen-pink: var(--color-rose-quartz);
+  --specimen-pink-border: var(--color-orchid-pink);
+  --specimen-orange: var(--color-apricot-wash);
+  --specimen-orange-border: var(--color-tangerine);
+  --specimen-green: var(--color-licheno);
+  --specimen-green-border: var(--color-forest-fern);
+  --specimen-blue: var(--color-sky-tint);
+  --specimen-blue-border: var(--color-cobalt);
+  --specimen-teal: #d8f1ef;
+  --specimen-teal-border: var(--color-peacock);
+  --specimen-purple: var(--color-lavender-veil);
+  --specimen-purple-border: var(--color-amethyst);
+  --chat-foreground: #1b1726;
+  --chat-muted: #524869;
+  --chat-code-bg: #f4effa;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #211b30;
+  --foreground: var(--color-lilac-mist);
+  --card: #2c243f;
+  --card-foreground: var(--color-lilac-mist);
+  --popover: #2c243f;
+  --popover-foreground: var(--color-lilac-mist);
+  --secondary: #362b4b;
+  --secondary-foreground: var(--color-lilac-mist);
+  --muted: #30263f;
+  --muted-foreground: #c4b5df;
+  --accent: #44355c;
+  --accent-foreground: var(--color-lilac-mist);
+  --destructive: #f4a4b9;
+  --border: #b8a3de;
+  --input: #a18bc9;
+  --input-surface: #261f36;
+  --ring: #bea7ed;
+  --separator: #504060;
+  --chart-1: #b8a3de;
+  --chart-2: #e49cbe;
+  --chart-3: #85c3a3;
+  --chart-4: #92b4de;
+  --chart-5: #e5ae8a;
+  --sidebar: #2c243f;
+  --sidebar-foreground: var(--color-lilac-mist);
+  --sidebar-accent: #44355c;
+  --sidebar-accent-foreground: var(--color-lilac-mist);
+  --sidebar-border: #504060;
+  --sidebar-ring: #bea7ed;
+  --specimen-pink: #412b3e;
+  --specimen-pink-border: #d48baa;
+  --specimen-orange: #3d2b29;
+  --specimen-orange-border: #df9e76;
+  --specimen-green: #243a33;
+  --specimen-green-border: #7dbf9d;
+  --specimen-blue: #29354c;
+  --specimen-blue-border: #8aadd6;
+  --specimen-teal: #24383d;
+  --specimen-teal-border: #79bdb9;
+  --specimen-purple: #352a4c;
+  --specimen-purple-border: #b39be0;
+  --chat-foreground: #faf7ff;
+  --chat-muted: #d3c7e6;
+  --chat-code-bg: #1f192d;
+}
+
+@layer components {
+  /* Blue is the deepest pastel; use iris for secondary copy to preserve contrast. */
+  [data-slot="card"][data-tone="blue"] {
+    --muted-foreground: var(--foreground);
+  }
+}
+
+@layer base {
+  * {
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 38%, transparent) transparent;
+    scrollbar-width: thin;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--muted-foreground) 38%, transparent);
+    background-clip: padding-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--muted-foreground) 58%, transparent);
+    background-clip: padding-box;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    @apply bg-background;
+  }
+
+  body {
+    @apply m-0 min-w-80 bg-background font-sans text-body text-foreground;
+    letter-spacing: 0.007em;
+  }
+
+  #root {
+    @apply min-h-svh;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-display font-light;
+    text-wrap: balance;
+  }
+
+  h1 {
+    @apply text-display;
+  }
+
+  h2 {
+    @apply text-heading;
+  }
+
+  h3 {
+    @apply text-heading-sm;
+  }
+
+  h4 {
+    @apply text-subheading;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 4px;
+  }
+
+  ::selection {
+    background: var(--accent);
+    color: var(--accent-foreground);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

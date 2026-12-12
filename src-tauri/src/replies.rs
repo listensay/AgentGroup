@@ -1,0 +1,1277 @@
+use std::{
+    collections::{HashMap, HashSet}, fmt::Write, path::PathBuf, sync::Arc, time::Duration,
+};
+
+use rusqlite::{Transaction, params};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::{
+    sync::watch,
+    task::{Id, JoinSet},
+};
+
+use crate::{
+    codex_rollout::Rollout,
+    database::{Agent, Database, DbResult},
+    database::{group_members, mentions},
+    environment::{cli_environment, default_model},
+    reply_control, roles,
+    terminal::{Execution, TerminalSnapshot, Terminals},
+    workbench::{Workbench, session_directory},
+};
+
+const CODEX_RESUME_PROMPT: &str = "继续";
+const PRIOR_HISTORY_LIMIT: i64 = 6;
+const PRIOR_MESSAGE_MAX_CHARS: usize = 500;
+const DISPATCHER_HANDOFF_MAX_CHARS: usize = 600;
+const TEAMMATE_HANDOFF_MAX_CHARS: usize = 400;
+
+pub(crate) struct ReplyQueue(watch::Sender<()>);
+
+impl ReplyQueue {
+    pub(crate) fn new() -> Self {
+        Self(watch::channel(()).0)
+    }
+    pub(crate) fn wake(&self) {
+        self.0.send_replace(());
+    }
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
+    }
+}
+
+struct Job {
+    id: i64,
+    group_id: String,
+    agent_id: String,
+    request_id: String,
+    path: PathBuf,
+    agent: Agent,
+    members: Vec<(String, String)>,
+    prompt: String,
+    session_id: Option<String>,
+}
+
+struct ExecutionOutput {
+    text: String,
+    model: Option<String>,
+}
+
+fn stop_job_chain(tx: &Transaction, job: &Job, error: &str) -> DbResult<()> {
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error=? WHERE id=?",
+        (error, job.id),
+    )?;
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
+         WHERE status='queued' AND id<>? AND EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.id=reply_jobs.message_id AND coalesce(m.reply_to,m.id)=?
+         )",
+        params![job.id, job.request_id],
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ReplyProgress {
+    job_id: i64,
+    agent_id: String,
+    message_id: String,
+    kind: &'static str,
+    text: String,
+}
+
+fn clean_progress(text: &str) -> Option<String> {
+    let mut clean = String::with_capacity(text.len());
+    let mut escape = false;
+    for character in text.chars() {
+        if escape {
+            if character.is_ascii_alphabetic() {
+                escape = false;
+            }
+            continue;
+        }
+        if character == '\u{1b}' {
+            escape = true;
+            continue;
+        }
+        if character == '\r' {
+            continue;
+        }
+        clean.push(character);
+    }
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() { return None; }
+    Some(clean.chars().take(500).collect())
+}
+
+fn emit_progress(app: &AppHandle, job: &Job, text: &str) {
+    let Some(text) = clean_progress(text) else { return; };
+    let _ = app.emit("reply-progress", ReplyProgress {
+        job_id: job.id,
+        agent_id: job.agent_id.clone(),
+        message_id: job.request_id.clone(),
+        kind: "step",
+        text,
+    });
+}
+
+pub(crate) fn stop_blocked_jobs(tx: &Transaction<'_>) -> DbResult<()> {
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
+         WHERE status='queued' AND EXISTS (
+             SELECT 1 FROM reply_jobs failed
+             JOIN messages failed_message ON failed_message.id=failed.message_id
+             JOIN messages failed_request ON failed_request.id=coalesce(failed_message.reply_to,failed_message.id)
+             JOIN messages queued_message ON queued_message.id=reply_jobs.message_id
+             WHERE failed.status='failed'
+               AND failed.error<>'前序任务执行失败，后续任务已停止'
+               AND failed_request.id=coalesce(queued_message.reply_to,queued_message.id)
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", trimmed[..end].trim_end()),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn strip_dispatch_lines(text: &str, members: &[(String, String)]) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    if let Some((body, _)) = normalized.rsplit_once("```agentgroup-tasks\n") {
+        return body.trim().to_owned();
+    }
+    Reply::mention_tasks(normalized, members)
+        .0
+        .trim()
+        .to_owned()
+}
+
+fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Job>> {
+    stop_blocked_jobs(tx)?;
+    let mut candidates = tx.prepare(
+        "SELECT j.id, j.group_id, p.path FROM reply_jobs j
+         JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
+         JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
+         WHERE j.status='queued' ORDER BY request.rowid,j.id",
+    )?;
+    let mut rows = candidates.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let group_id: String = row.get(1)?;
+        let mut path = PathBuf::from(row.get::<_, String>(2)?);
+        if path.is_absolute() {
+            path = path.canonicalize().unwrap_or(path);
+        }
+        // A live process retains its working directory even if the user edits or deletes the project.
+        if active
+            .values()
+            .any(|job| job.group_id == group_id || job.path == path)
+        {
+            continue;
+        }
+
+        let (mut job, turn, request, task, source_message_id, dispatcher_name) = tx.query_row(
+            "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
+                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户')
+             FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
+             JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
+            [id],
+            |row| {
+                let agent = Agent {
+                    name: row.get(2)?,
+                    role: row.get(3)?,
+                    cli: row.get(4)?,
+                    model: row.get(5)?,
+                    default_model: None,
+                };
+                let name: String = row.get(6)?;
+                let topic: String = row.get(7)?;
+                let agent_id: String = row.get(0)?;
+                let session_id = row
+                    .get::<_, Option<String>>(11)?
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                let mut prompt = String::new();
+                if let Some(role) = roles::role(&agent_id) {
+                    writeln!(prompt, "{}", role.instructions(&name, &agent.name, &agent.role))
+                        .expect("writing to String cannot fail");
+                } else {
+                    writeln!(prompt, "你在「{name}」工作群里是「{}」，负责{}。", agent.name, agent.role)
+                        .expect("writing to String cannot fail");
+                }
+                prompt.push_str("像平时工作群里的同事一样自然、简洁地沟通与交接，不写官腔或长篇报告；完成后简要说明做了什么、关键改动和需要下游留意的细节。\n");
+                prompt.push_str("仅在当前工作目录内操作，遵守用户范围限制；单次工具报错时自行排查重试，只有最终无法完成时才停止派发并说明原因。\n");
+                if !topic.trim().is_empty() {
+                    writeln!(prompt, "群组背景：{}", topic.trim())
+                        .expect("writing to String cannot fail");
+                }
+                let job = Job {
+                    id, group_id, path, agent_id, request_id: row.get(1)?, agent, members: Vec::new(), prompt, session_id,
+                };
+                Ok((
+                    job,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                ))
+            },
+        )?;
+        let mut member_query = tx.prepare("SELECT a.id,a.name,a.role FROM group_members m JOIN agents a ON a.id=m.agent_id WHERE m.group_id=? ORDER BY m.position")?;
+        let mut recipients = member_query.query([&job.group_id])?;
+        let mut targets = String::new();
+        while let Some(row) = recipients.next()? {
+            let member_id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            job.members.push((member_id.clone(), name.clone()));
+            if roles::can_assign(&job.agent_id, &member_id) {
+                let specialty: String = row.get(2)?;
+                let boundary = roles::role(&member_id).map_or(specialty.as_str(), |role| role.boundary);
+                writeln!(targets, "@{name}：{boundary}")?;
+            }
+        }
+        let task = task
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if task.is_none() {
+            let mut prior_query = tx.prepare(
+                "SELECT coalesce(m.author_name,'用户'), m.author_id IS NOT NULL, m.text FROM messages m
+                 LEFT JOIN messages original ON original.id=m.reply_to
+                 WHERE m.group_id=? AND coalesce(original.rowid,m.rowid)<?
+                 ORDER BY m.rowid DESC LIMIT ?",
+            )?;
+            let prior_messages: Vec<(String, bool, String)> = prior_query
+                .query_map(params![job.group_id, turn, PRIOR_HISTORY_LIMIT], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut prior_lines = Vec::new();
+            for (author, is_agent, text) in prior_messages.into_iter().rev() {
+                let cleaned = if is_agent {
+                    strip_dispatch_lines(&text, &job.members)
+                } else {
+                    text.trim().to_owned()
+                };
+                if !cleaned.is_empty() {
+                    prior_lines.push(format!(
+                        "{author}：{}",
+                        truncate_chars(&cleaned, PRIOR_MESSAGE_MAX_CHARS)
+                    ));
+                }
+            }
+            if !prior_lines.is_empty() {
+                writeln!(job.prompt, "\n近期群聊背景：")?;
+                for line in prior_lines {
+                    writeln!(job.prompt, "{line}")?;
+                }
+            }
+            writeln!(job.prompt, "\n用户需求：{request}")?;
+        } else {
+            writeln!(job.prompt, "\n用户原始需求：{request}")?;
+            writeln!(
+                job.prompt,
+                "{dispatcher_name}交办给你的任务：{}",
+                task.as_deref().unwrap_or_default()
+            )?;
+        }
+        let mut handoff_query = tx.prepare(
+            "SELECT m.id, coalesce(m.author_name,'成员'), m.text FROM messages m
+             WHERE m.group_id=? AND m.reply_to=?
+             ORDER BY m.rowid",
+        )?;
+        let handoffs: Vec<(String, String, String)> = handoff_query
+            .query_map(params![job.group_id, job.request_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut handoff_lines = Vec::new();
+        for (message_id, author, text) in handoffs {
+            let cleaned = strip_dispatch_lines(&text, &job.members);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let limit = if message_id == source_message_id {
+                DISPATCHER_HANDOFF_MAX_CHARS
+            } else {
+                TEAMMATE_HANDOFF_MAX_CHARS
+            };
+            handoff_lines.push(format!("- {author}：{}", truncate_chars(&cleaned, limit)));
+        }
+        if !handoff_lines.is_empty() {
+            writeln!(job.prompt, "\n本轮同事交接：")?;
+            for line in handoff_lines {
+                writeln!(job.prompt, "{line}")?;
+            }
+        }
+        if !targets.is_empty() {
+            writeln!(job.prompt, "\n可协作派发的同事：\n{targets}")?;
+            job.prompt.push_str("以上是可用成员，不是必须安排的任务清单。仅在当前需求确实需要对应职责时派发具体任务；未派发的成员不参与本轮。无需协作时直接回复，后续阶段的任务在需要交接时再派发。\n");
+            if job.agent_id == "planner" {
+                job.prompt.push_str("先理解用户需求和已有交付，再决定派发对象。修改文字内容不涉及绘图或素材制作时，只安排负责修改的成员，不派发美术；不因成员在群内而为其安排等待任务。\n");
+            }
+            let mut assigned_query = tx.prepare(
+                "SELECT a.name FROM reply_jobs j
+                 JOIN agents a ON a.id=j.agent_id JOIN messages m ON m.id=j.message_id
+                 WHERE j.group_id=? AND coalesce(m.reply_to,m.id)=? AND j.agent_id<>?
+                 UNION ALL
+                 SELECT coalesce(m.author_name,a.name) FROM messages m
+                 LEFT JOIN agents a ON a.id=m.author_id
+                 WHERE m.group_id=? AND m.reply_to=? AND m.author_id IS NOT NULL AND m.author_id<>?",
+            )?;
+            let mut assigned_rows = assigned_query.query(params![
+                job.group_id,
+                job.request_id,
+                job.agent_id,
+                job.group_id,
+                job.request_id,
+                job.agent_id
+            ])?;
+            let mut seen_assigned = HashSet::new();
+            let mut assigned_names = Vec::new();
+            while let Some(row) = assigned_rows.next()? {
+                let name: String = row.get(0)?;
+                if seen_assigned.insert(name.clone()) {
+                    assigned_names.push(name);
+                }
+            }
+            if !assigned_names.is_empty() {
+                writeln!(
+                    job.prompt,
+                    "本轮已安排：{}（勿重复派发）",
+                    assigned_names.join("、")
+                )?;
+            }
+            job.prompt.push_str("需要交接任务时，在回复末尾按依赖顺序另起一行，直接使用 @成员名称 具体交代与交付物（每项一行、用上方完整名称、每人只写一次，不加列表符号、代码块或标题；正文里的普通提及不会触发派发）。\n");
+        }
+        tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
+        return Ok(Some(job));
+    }
+    Ok(None)
+}
+
+async fn cancelled(app: &AppHandle, id: i64) {
+    let db = app.state::<Database>();
+    let mut changes = app.state::<ReplyQueue>().0.subscribe();
+    loop {
+        if matches!(db.transaction(|tx| running(tx, id)), Ok(false))
+            || changes.changed().await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn configure_codex_command(
+    command: &mut tokio::process::Command,
+    no_daemon: bool,
+    model: Option<&str>,
+    prompt: &str,
+    resume_session: Option<&str>,
+    configure_task: impl FnOnce(&mut tokio::process::Command) -> DbResult<()>,
+) -> DbResult<()> {
+    if resume_session.is_some() {
+        command.arg("resume");
+    }
+    if no_daemon {
+        command.arg("--no-daemon");
+    }
+    configure_task(command)?;
+    if let Some(model) = model {
+        command.arg("--model").arg(model);
+    }
+    command.arg("--no-alt-screen");
+    if let Some(session_id) = resume_session {
+        command.arg(session_id).arg(CODEX_RESUME_PROMPT);
+    } else {
+        command.arg(prompt);
+    }
+    Ok(())
+}
+
+fn persist_session_id(
+    app: &AppHandle,
+    job_id: i64,
+    rollout: &mut Option<Rollout>,
+    saved_session_id: &mut Option<String>,
+) {
+    if job_id < 0 { return; }
+    let Some(rollout) = rollout.as_mut() else {
+        return;
+    };
+    let _ = rollout.discover_files();
+    let Some(session_id) = rollout.session_id() else {
+        return;
+    };
+    if saved_session_id.as_deref() == Some(session_id) {
+        return;
+    }
+    let db = app.state::<Database>();
+    if db
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE reply_jobs SET session_id=? WHERE id=?",
+                params![session_id, job_id],
+            )?;
+            Ok(())
+        })
+        .is_ok()
+    {
+        *saved_session_id = Some(session_id.to_owned());
+    }
+}
+
+pub(crate) async fn generate_group_name(
+    app: &AppHandle,
+    id: i64,
+    group_id: &str,
+    agent: &Agent,
+    prompt: String,
+) -> DbResult<String> {
+    let directory = session_directory()?;
+    let job = Job {
+        id: -id,
+        group_id: group_id.to_owned(),
+        agent_id: "assistant".to_owned(),
+        request_id: String::new(),
+        path: directory.path().to_owned(),
+        agent: Agent {
+            name: agent.name.clone(),
+            role: agent.role.clone(),
+            cli: agent.cli.clone(),
+            model: agent.model.clone(),
+            default_model: None,
+        },
+        members: Vec::new(),
+        prompt,
+        session_id: None,
+    };
+    Ok(execute(app, &job).await?.text)
+}
+
+async fn execute(
+    app: &AppHandle,
+    job: &Job,
+) -> Result<ExecutionOutput, Box<dyn std::error::Error + Send + Sync>> {
+    if !job.path.is_absolute() || !job.path.is_dir() {
+        return Err("项目目录不可用，请编辑项目目录".into());
+    }
+    let cancellation = cancelled(app, job.id);
+    tokio::pin!(cancellation);
+    let environment = tokio::select! {
+        biased;
+        _ = &mut cancellation => return Err("任务已取消".into()),
+        environment = cli_environment() => environment?,
+    };
+    let cli = job.agent.cli.as_str();
+    let configured_model = job
+        .agent
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let mut command = environment.command(cli)?;
+    let bench = Workbench::member(app, &job.agent_id, cli)?;
+    let control = session_directory()?;
+    // Snapshot existing rollouts before launch: this member can have older
+    // sessions with the same project cwd, which must not complete a new job.
+    let mut resumed_session = None;
+    let mut saved_session_id = None;
+    let mut rollout = if cli == "codex" {
+        if let Some(session_id) = job.session_id.as_deref() {
+            if let Some(existing) = Rollout::resume(&bench.config_dir, &job.path, session_id)? {
+                resumed_session = Some(session_id);
+                saved_session_id = Some(session_id.to_owned());
+                Some(existing)
+            } else {
+                let _ = app.state::<Database>().transaction(|tx| {
+                    tx.execute("UPDATE reply_jobs SET session_id=NULL WHERE id=?", [job.id])?;
+                    Ok(())
+                });
+                Some(Rollout::new(&bench.config_dir, &job.path)?)
+            }
+        } else {
+            Some(Rollout::new(&bench.config_dir, &job.path)?)
+        }
+    } else {
+        None
+    };
+    if cli == "codex" {
+        let mut help = environment.command(cli)?;
+        if resumed_session.is_some() {
+            help.arg("resume");
+        }
+        help.arg("--help");
+        let supported = tokio::select! {
+            biased;
+            _ = &mut cancellation => return Err("任务已取消".into()),
+            output = tokio::time::timeout(Duration::from_secs(5), help.output()) => {
+                matches!(output, Ok(Ok(output)) if String::from_utf8_lossy(&output.stdout).contains("--no-daemon"))
+            }
+        };
+        configure_codex_command(
+            &mut command,
+            supported,
+            configured_model,
+            &job.prompt,
+            resumed_session,
+            |cmd| bench.for_task(cmd, &job.path, control.path()),
+        )?;
+    } else {
+        bench.for_task(&mut command, &job.path, control.path())?;
+        if let Some(model) = configured_model {
+            command.arg("--model").arg(model);
+        }
+        match cli {
+            "claude" => { command.arg(&job.prompt); }
+            "agy" => {
+                command.arg("--prompt-interactive").arg(format!(
+                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复与需要派发的 @成员任务。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
+                    job.prompt
+                ));
+            }
+            _ => return Err("不支持的 CLI".into()),
+        }
+    }
+    let terminal = app.state::<Terminals>().start(job.id, command)
+        .map_err(|error| format!("启动 {cli} 失败：{error}"))?;
+    let _execution = Execution(terminal.clone());
+    let mut interval = tokio::time::interval(Duration::from_millis(150));
+    let mut exited = None;
+    let result: Result<String, Box<dyn std::error::Error + Send + Sync>> = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancellation => return Err("任务已取消".into()),
+                _ = interval.tick() => (),
+            }
+            if let Some(error) = terminal.error() { return Err(error.into()); }
+            let native = match &mut rollout {
+                Some(rollout) => rollout.poll(control.path())?,
+                None => None,
+            };
+            persist_session_id(app, job.id, &mut rollout, &mut saved_session_id);
+            // Only terminal task failures and interruptions invalidate a reply.
+            // Recoverable tool and request errors remain inside the native CLI.
+            let controlled = reply_control::result(control.path())?;
+            if let Some(error) = controlled.as_ref().and_then(|result| result.error.as_ref()) {
+                return Err(error.clone().into());
+            }
+            let status = terminal.status()?;
+            if let Some(status) = &status {
+                if !status.success() {
+                    return Err(format!("{cli} 执行失败（退出码 {}）", status.exit_code()).into());
+                }
+            }
+            let completion = match cli {
+                "codex" => native,
+                "agy" if !control.path().join("idle").is_file() => None,
+                _ => controlled,
+            };
+            if let Some(completion) = completion {
+                if let Some(error) = completion.error { return Err(error.into()); }
+                if completion.text.trim().is_empty() { return Err(format!("{cli} 未返回回复").into()); }
+                // Stop before allowing another member to work in this project.
+                // Execution also stops the process on cancellation and all errors.
+                terminal.stop();
+                if let Some(error) = reply_control::result(control.path())?.and_then(|result| result.error) {
+                    return Err(error.into());
+                }
+                return Ok(completion.text.trim().to_owned());
+            }
+            if status.is_some() || terminal.closed() {
+                let since = exited.get_or_insert_with(std::time::Instant::now);
+                // Native hooks / rollout writers can flush just after process exit.
+                if since.elapsed() > Duration::from_secs(2) {
+                    return Err(format!("{cli} 已停止，任务未完成").into());
+                }
+            }
+        }
+    }
+    .await;
+    persist_session_id(app, job.id, &mut rollout, &mut saved_session_id);
+    let text = result?;
+    let db = app.state::<Database>();
+    let model = configured_model
+        .map(str::to_owned)
+        .or_else(|| rollout.as_ref().and_then(|r| r.model()).map(str::to_owned))
+        .or_else(|| default_model(db.data_dir(), &job.agent_id, cli));
+    Ok(ExecutionOutput { text, model })
+}
+
+fn running(tx: &Transaction, id: i64) -> DbResult<bool> {
+    if id < 0 {
+        return Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_naming_jobs WHERE id=? AND status='running')",
+            [-id],
+            |row| row.get(0),
+        )?);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE id=? AND status='running')",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Deserialize)]
+struct Assignment {
+    recipient: String,
+    task: String,
+}
+
+struct Reply {
+    text: String,
+    assignments: Vec<Assignment>,
+}
+
+impl Reply {
+    fn parse(text: String, sender: &str, members: &[(String, String)]) -> Result<Self, String> {
+        let text = text.replace("\r\n", "\n");
+        let (body, assignments) = if let Some((body, block)) = text.rsplit_once("```agentgroup-tasks\n")
+            .filter(|(body, _)| {
+                if !body.is_empty() && !body.ends_with('\n') { return false; }
+                let mut fence = None;
+                for line in body.lines() { Self::code_line(line, &mut fence); }
+                fence.is_none()
+            })
+        {
+            let json = block.trim_end().strip_suffix("\n```").ok_or("任务派发格式无效")?;
+            let assignments = serde_json::from_str(json).map_err(|_| "任务派发格式无效")?;
+            (body.trim_end().to_owned(), assignments)
+        } else {
+            Self::mention_tasks(text, members)
+        };
+        let mut recipients = std::collections::HashSet::new();
+        for assignment in &assignments {
+            if !roles::can_assign(sender, &assignment.recipient) || assignment.task.trim().is_empty()
+                || !recipients.insert(&assignment.recipient) {
+                return Err("派发对象或任务无效".to_owned());
+            }
+        }
+        if assignments.is_empty() && body.trim().is_empty() {
+            return Err("CLI 未返回回复".to_owned());
+        }
+        Ok(Self { text: body, assignments })
+    }
+
+    fn code_line(line: &str, fence: &mut Option<(char, usize)>) -> bool {
+        let trimmed = line.trim();
+        let indented = line.starts_with('\t') || line.starts_with("    ");
+        let mut code = fence.is_some() || indented;
+        if !indented {
+            if let Some(marker) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~') {
+                let length = trimmed.chars().take_while(|c| *c == marker).count();
+                if length >= 3 {
+                    match *fence {
+                        None => { *fence = Some((marker, length)); code = true; }
+                        Some((open, minimum)) if marker == open && length >= minimum
+                            && trimmed[length..].trim().is_empty() => { *fence = None; }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        code
+    }
+
+    fn mention_tasks(mut text: String, members: &[(String, String)]) -> (String, Vec<Assignment>) {
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        let mut fence: Option<(char, usize)> = None;
+        for line in text.split_inclusive('\n') {
+            let code = Self::code_line(line, &mut fence);
+            lines.push((offset, line.trim(), code));
+            offset += line.len();
+        }
+        let mut assignments = Vec::new();
+        let mut body_end = text.len();
+        for (offset, line, code) in lines.into_iter().rev() {
+            if line.is_empty() { continue; }
+            if code { break; }
+            let Some((range, recipient)) = mentions(line, members).into_iter().next()
+                .filter(|(range, _)| range.start == 1)
+            else { break; };
+            let suffix = &line[range.end..];
+            if !suffix
+                .chars()
+                .next()
+                .is_some_and(|character| {
+                    character.is_whitespace() || matches!(character, ':' | '：' | ',' | '，')
+                })
+            {
+                break;
+            }
+            let task = suffix
+                .trim_start()
+                .trim_start_matches([':', '：', ',', '，'])
+                .trim();
+            if task.is_empty() { break; }
+            assignments.push(Assignment { recipient: recipient.to_owned(), task: task.to_owned() });
+            body_end = offset;
+        }
+        assignments.reverse();
+        text.truncate(body_end);
+        (text.trim_end().to_owned(), assignments)
+    }
+
+    fn save(
+        &self,
+        tx: &Transaction,
+        job: &Job,
+        model: Option<&str>,
+        terminal: Option<&TerminalSnapshot>,
+    ) -> DbResult<()> {
+        let members = group_members(tx, &job.group_id)?;
+        let mut text = self.text.clone();
+        let mut tasks = Vec::new();
+        for assignment in &self.assignments {
+            if !text.is_empty() { text.push('\n'); }
+            if let Some((id, name)) = members.iter().find(|(id, _)| id == &assignment.recipient) {
+                write!(text, "@{name} {}", assignment.task.trim())?;
+                let already_assigned: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM messages WHERE group_id=? AND reply_to=? AND author_id=?
+                         UNION ALL
+                         SELECT 1 FROM reply_jobs j JOIN messages m ON m.id=j.message_id
+                         WHERE j.group_id=? AND j.agent_id=? AND coalesce(m.reply_to,m.id)=?
+                     )",
+                    params![job.group_id, job.request_id, id, job.group_id, id, job.request_id],
+                    |row| row.get(0),
+                )?;
+                if !already_assigned {
+                    tasks.push((id, assignment.task.trim()));
+                }
+            } else {
+                write!(text, "任务未派发（成员不在群内）：{}", assignment.task.trim())?;
+            }
+        }
+        let message_id: String = tx.query_row(
+            "INSERT INTO messages(group_id,reply_to,author_id,author_name,author_role,author_cli,author_model,text)
+             VALUES (?,?,?,?,?,?,?,?) RETURNING id",
+            params![job.group_id, job.request_id, job.agent_id, job.agent.name, job.agent.role, job.agent.cli, model, text],
+            |r| r.get(0),
+        )?;
+        if let Some(terminal) = terminal {
+            tx.execute(
+                "INSERT INTO reply_terminals(id,message_id,snapshot) VALUES (?,?,?)",
+                params![job.id, message_id, serde_json::to_string(terminal)?],
+            )?;
+        }
+        for (id, task) in tasks {
+            tx.execute("INSERT INTO reply_jobs(group_id,agent_id,message_id,task) VALUES (?,?,?,?)",
+                params![job.group_id, id, message_id, task])?;
+        }
+        tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.id])?;
+        Ok(())
+    }
+}
+
+async fn handle_job(app: AppHandle, job: Arc<Job>) {
+    let db = app.state::<Database>();
+    emit_progress(&app, &job, "已开始执行");
+    let result = execute(&app, &job)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|output| Reply::parse(output.text, &job.agent_id, &job.members).map(|reply| (reply, output.model)));
+    let terminal = if result.is_ok() {
+        app.state::<Terminals>().finished_snapshot(job.id).await
+    } else {
+        None
+    };
+    loop {
+        let saved = db.transaction(|tx| {
+            if !running(tx, job.id)? {
+                return Ok(());
+            }
+            match &result {
+                Ok((reply, model)) => reply.save(tx, &job, model.as_deref(), terminal.as_ref())?,
+                Err(error) => {
+                    stop_job_chain(tx, &job, error)?;
+                }
+            }
+            Ok(())
+        });
+        match saved {
+            Ok(()) => break,
+            Err(error) => {
+                eprintln!("保存 CLI 执行结果失败：{error}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let _ = app.emit("workspace-changed", ());
+}
+
+pub(crate) async fn run(app: AppHandle) {
+    let mut changes = app.state::<ReplyQueue>().0.subscribe();
+    let db = app.state::<Database>();
+    let mut tasks = JoinSet::new();
+    let mut active = HashMap::new();
+    loop {
+        if let Ok(jobs) = db.transaction(|tx| {
+            let mut query = tx.prepare("SELECT id FROM reply_jobs")?;
+            Ok(query.query_map([], |row| row.get(0))?.collect::<Result<HashSet<i64>, _>>()?)
+        }) {
+            app.state::<Terminals>().prune(&jobs);
+        }
+        match db.transaction(|tx| claim(tx, &active)) {
+            Ok(Some(job)) => {
+                app.state::<Terminals>().remove(job.id);
+                let job = Arc::new(job);
+                let task = tasks.spawn(handle_job(app.clone(), job.clone()));
+                active.insert(task.id(), job);
+                let _ = app.emit("workspace-changed", ());
+            }
+            Ok(None) => tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() { break; }
+                }
+                Some(finished) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    match finished {
+                        Ok((id, ())) => { active.remove(&id); }
+                        Err(error) => {
+                            if let Some(job) = active.remove(&error.id()) {
+                                if let Err(error) = db.transaction(|tx| {
+                                    stop_job_chain(tx, &job, "执行已中断")?;
+                                    Ok(())
+                                }) {
+                                    eprintln!("保存中断状态失败：{error}");
+                                }
+                                let _ = app.emit("workspace-changed", ());
+                            }
+                        }
+                    }
+                }
+            },
+            Err(error) => {
+                eprintln!("读取回复队列失败：{error}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_reply_keeps_terminal_history_after_pruning_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let job = database.transaction(|tx| {
+            tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [directory.path().to_str().unwrap()])?;
+            tx.execute("INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group')", [])?;
+            tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group','programmer',0)", [])?;
+            tx.execute("INSERT INTO messages(id,group_id,text) VALUES ('request','group','修改项目')", [])?;
+            tx.execute("INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','programmer','request')", [])?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        }).unwrap();
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "printf '\\033[32m第一条记录\\033[0m\\n'; printf '最后一条记录\\n'"]);
+        command.current_dir(&job.path);
+        let terminals = Terminals::default();
+        let session = terminals.start(job.id, command).unwrap();
+        let guard = Execution(session.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.status().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(guard);
+        let terminal = terminals.finished_snapshot(job.id).await.unwrap();
+        assert_eq!(serde_json::to_value(&terminal).unwrap()["closed"], true);
+        let reply = Reply::parse("已完成".into(), "programmer", &job.members).unwrap();
+        let reply_id = database.transaction(|tx| {
+            reply.save(tx, &job, Some("gpt-5.4"), Some(&terminal))?;
+            assert_eq!(tx.query_row("SELECT count(*) FROM reply_jobs", [], |row| row.get::<_, i64>(0))?, 0);
+            Ok(tx.query_row("SELECT message_id FROM reply_terminals WHERE id=?", [job.id], |row| row.get::<_, String>(0))?)
+        }).unwrap();
+        assert_ne!(reply_id, job.request_id);
+        terminals.prune(&HashSet::new());
+        assert!(terminals.finished_snapshot(job.id).await.is_none());
+        drop(database);
+
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            let saved = crate::terminal::saved_snapshot(tx, job.id)?.unwrap();
+            let original = serde_json::to_value(&terminal)?;
+            assert_eq!(serde_json::to_value(&saved)?, original);
+            let bytes = original["frames"].as_array().unwrap().iter()
+                .flat_map(|frame| frame["data"].as_array().unwrap().iter().map(|byte| byte.as_u64().unwrap() as u8))
+                .collect();
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("\x1b[32m第一条记录\x1b[0m"));
+            assert!(text.contains("最后一条记录"));
+            assert_eq!(tx.query_row("SELECT text FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, String>(0))?, "已完成");
+            assert_eq!(
+                tx.query_row("SELECT author_model FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, Option<String>>(0))?,
+                Some("gpt-5.4".to_owned()),
+            );
+            tx.execute("DELETE FROM chat_groups WHERE id='group'", [])?;
+            assert!(crate::terminal::saved_snapshot(tx, job.id)?.is_none());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn codex_command_supports_fresh_and_resume_invocations() {
+        let mut fresh = tokio::process::Command::new("codex");
+        configure_codex_command(&mut fresh, true, Some("gpt-5.4"), "实现功能", None, |cmd| {
+            cmd.args(["-c", "trust=true", "--dangerously-bypass-approvals-and-sandbox"]);
+            Ok(())
+        })
+        .unwrap();
+        let fresh_args: Vec<String> = fresh
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            fresh_args,
+            vec![
+                "--no-daemon",
+                "-c",
+                "trust=true",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--model",
+                "gpt-5.4",
+                "--no-alt-screen",
+                "实现功能",
+            ],
+        );
+
+        let mut resumed = tokio::process::Command::new("codex");
+        configure_codex_command(
+            &mut resumed,
+            true,
+            Some("gpt-5.4"),
+            "实现功能",
+            Some("sess-123"),
+            |cmd| {
+                cmd.args(["-c", "trust=true", "--dangerously-bypass-approvals-and-sandbox"]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let resumed_args: Vec<String> = resumed
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            resumed_args,
+            vec![
+                "resume",
+                "--no-daemon",
+                "-c",
+                "trust=true",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--model",
+                "gpt-5.4",
+                "--no-alt-screen",
+                "sess-123",
+                "继续",
+            ],
+        );
+    }
+
+    #[test]
+    fn each_member_receives_the_project_and_native_tool_instructions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(include_str!("schema.sql")).unwrap();
+        let tx = connection.transaction().unwrap();
+        roles::seed_members(&tx).unwrap();
+        tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [root.path().to_str().unwrap()]).unwrap();
+        tx.execute("INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group')", []).unwrap();
+        tx.execute("INSERT INTO messages(id,group_id,text) VALUES ('request','group','修改项目')", []).unwrap();
+        for (position, role) in roles::ROLES.iter().filter(|role| role.id != "assistant").enumerate() {
+            tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, i64::try_from(position).unwrap()]).unwrap();
+            tx.execute("INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group',?,'request')", [role.id]).unwrap();
+        }
+        for role in roles::ROLES.iter().filter(|role| role.id != "assistant") {
+            let job = claim(&tx, &HashMap::new()).unwrap().unwrap();
+            assert_eq!(job.agent_id, role.id);
+            assert_eq!(job.path, root.path().canonicalize().unwrap());
+            assert!(job.prompt.contains(role.boundary));
+            assert!(!job.prompt.contains("项目目录："));
+            assert!(!job.prompt.contains(&job.path.display().to_string()));
+            assert!(job.prompt.contains("当前工作目录"));
+            assert!(job.prompt.contains("像平时工作群里的同事一样"));
+            assert!(job.prompt.contains("自行排查重试"));
+            assert!(!job.prompt.contains("临时目录"));
+            assert!(!job.prompt.contains("agentgroup_files"));
+            assert!(!job.prompt.contains("不要通过 CLI 子代理"));
+        }
+    }
+
+    #[test]
+    fn dispatch_requires_valid_recipients_and_complete_json() {
+        let reply = Reply::parse("已完成\n```agentgroup-tasks\n[{\"recipient\":\"tester\",\"task\":\"测试变更\"}]\n```".into(), "programmer", &[]).unwrap();
+        assert_eq!(reply.text, "已完成");
+        assert_eq!(reply.assignments.len(), 1);
+        assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"programmer\",\"task\":\"修改代码\"}]\n```".into(), "tester", &[]).is_err());
+        assert!(Reply::parse("```agentgroup-tasks\n[".into(), "planner", &[]).is_err());
+        assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"tester\",\"task\":\"A\"},{\"recipient\":\"tester\",\"task\":\"B\"}]\n```".into(), "planner", &[]).is_err());
+    }
+
+    fn dispatch_members() -> Vec<(String, String)> {
+        [
+            ("planner", "策划"),
+            ("programmer", "程序"),
+            ("artist", "美术"),
+            ("tester", "测试"),
+            ("designer", "程序 设计"),
+            ("assistant", "群助手AI"),
+        ].into_iter().map(|(id, name)| (id.to_owned(), name.to_owned())).collect()
+    }
+
+    #[test]
+    fn mention_dispatch_uses_complete_names_and_dependency_order() {
+        let reply = Reply::parse(
+            "已整理需求。\n\n@美术：制作图标\n@程序 设计，调整布局\n@程序, 实现网页\n@测试 执行验收\n".into(),
+            "planner",
+            &dispatch_members(),
+        ).unwrap();
+        assert_eq!(reply.text, "已整理需求。");
+        assert_eq!(reply.assignments.iter().map(|task| task.recipient.as_str()).collect::<Vec<_>>(), ["artist", "designer", "programmer", "tester"]);
+        assert_eq!(reply.assignments[0].task, "制作图标");
+        assert_eq!(reply.assignments[1].task, "调整布局");
+        assert_eq!(reply.assignments[2].task, "实现网页");
+    }
+
+    #[test]
+    fn ordinary_mentions_and_code_examples_do_not_dispatch() {
+        for text in [
+            "请 @程序 处理网页。",
+            "成员包括 @程序 和 @测试。",
+            "@程序",
+            "@程序员 实现网页",
+            "@程序实现网页",
+            "`@程序 实现网页`",
+            "\\@程序 实现网页",
+            "> @程序 实现网页",
+            "- @程序 实现网页",
+            "1. @程序 实现网页",
+            "@程序 实现网页\n以上为示例",
+            "    @程序 实现网页",
+            "\t@程序 实现网页",
+            "```text\n@程序 实现网页\n```",
+            "~~~text\n@程序 实现网页\n~~~",
+            "```text\n@程序 实现网页",
+            "````markdown\n```agentgroup-tasks\n[{\"recipient\":\"programmer\",\"task\":\"示例任务\"}]\n```\n````",
+        ] {
+            let reply = Reply::parse(text.into(), "planner", &dispatch_members()).unwrap();
+            assert!(reply.assignments.is_empty(), "unexpected dispatch for {text:?}");
+            assert_eq!(reply.text, text);
+        }
+        let reply = Reply::parse("示例：\n```text\n@程序 示例任务\n```\n\n@测试 验收网页".into(), "programmer", &dispatch_members()).unwrap();
+        assert_eq!(reply.assignments.len(), 1);
+        assert_eq!(reply.assignments[0].recipient, "tester");
+        assert!(reply.text.ends_with("```"));
+    }
+
+    #[test]
+    fn mention_dispatch_rejects_duplicates_and_role_violations() {
+        assert!(Reply::parse("@测试 执行测试\n@测试 再次测试".into(), "planner", &dispatch_members()).is_err());
+        assert!(Reply::parse("@程序 修改实现".into(), "tester", &dispatch_members()).is_err());
+        assert!(Reply::parse("@程序 修改实现".into(), "programmer", &dispatch_members()).is_err());
+        assert!(Reply::parse(" \n ".into(), "planner", &dispatch_members()).is_err());
+        assert!(Reply::parse("@群助手AI 生成群名".into(), "planner", &dispatch_members()).is_err());
+        assert!(Reply::parse("@程序 修改实现".into(), "assistant", &dispatch_members()).is_err());
+        assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"assistant\",\"task\":\"生成群名\"}]\n```".into(), "planner", &dispatch_members()).is_err());
+    }
+
+    #[test]
+    fn planner_queues_only_the_member_assigned_for_text_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [directory.path().to_str().unwrap()])?;
+            tx.execute("INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group')", [])?;
+            for (position, role) in roles::ROLES.iter().enumerate() {
+                tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, position as i64])?;
+            }
+            tx.execute_batch(
+                "INSERT INTO messages(id,group_id,text) VALUES ('request','group','把首页标题改成产品中心');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','planner','request');",
+            )?;
+            let job = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(job.agent_id, "planner");
+            assert!(job.prompt.contains("仅在当前需求确实需要对应职责时派发具体任务"));
+            assert!(job.prompt.contains("不派发美术"));
+            assert!(!job.prompt.contains("@群助手AI："));
+            let reply = Reply::parse(
+                "修改首页标题即可。\n@程序 将首页标题改成产品中心".into(),
+                &job.agent_id,
+                &job.members,
+            )?;
+            reply.save(tx, &job, None, None)?;
+            let queued: Vec<(String, String)> = tx.prepare("SELECT agent_id,task FROM reply_jobs ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(queued, [("programmer".to_owned(), "将首页标题改成产品中心".to_owned())]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn planner_can_reply_without_dispatching_members() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [directory.path().to_str().unwrap()])?;
+            tx.execute("INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group')", [])?;
+            for (position, role) in roles::ROLES.iter().enumerate() {
+                tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, position as i64])?;
+            }
+            tx.execute_batch(
+                "INSERT INTO messages(id,group_id,text) VALUES ('request','group','介绍现有功能');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','planner','request');",
+            )?;
+            let job = claim(tx, &HashMap::new())?.unwrap();
+            let reply = Reply::parse("支持项目、群聊与任务派发。".into(), &job.agent_id, &job.members)?;
+            reply.save(tx, &job, None, None)?;
+            assert_eq!(tx.query_row("SELECT count(*) FROM reply_jobs", [], |row| row.get::<_, i64>(0))?, 0);
+            assert_eq!(tx.query_row("SELECT text FROM messages WHERE author_id='planner'", [], |row| row.get::<_, String>(0))?, "支持项目、群聊与任务派发。");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn saved_mentions_do_not_repeat_queued_or_completed_members_for_the_same_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [directory.path().to_str().unwrap()])?;
+            tx.execute("INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group')", [])?;
+            for (position, role) in roles::ROLES.iter().enumerate() {
+                tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, position as i64])?;
+            }
+            tx.execute_batch(
+                "INSERT INTO messages(id,group_id,text) VALUES ('request','group','实现网页');
+                 INSERT INTO messages(id,group_id,reply_to,author_id,author_name,text) VALUES ('tested','group','request','tester','测试','已验收');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','planner','request');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','programmer','request');",
+            )?;
+            let job = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(job.agent_id, "planner");
+            assert!(job.prompt.contains("@美术："));
+            assert!(job.prompt.contains("直接使用 @成员名称"));
+            assert!(job.prompt.contains("本轮已安排："));
+            assert!(!job.prompt.contains("已有任务："));
+            assert!(!job.prompt.contains("```agentgroup-tasks"));
+            let reply = Reply::parse("已整理需求\n@美术 制作图标\n@程序 实现网页\n@测试 验收网页".into(), &job.agent_id, &job.members)?;
+            reply.save(tx, &job, None, None)?;
+            let queued: Vec<(String, String)> = tx.prepare("SELECT agent_id,coalesce(task,'') FROM reply_jobs ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(queued, [("programmer".to_owned(), String::new()), ("artist".to_owned(), "制作图标".to_owned())]);
+            let text: String = tx.query_row("SELECT text FROM messages WHERE author_id='planner'", [], |row| row.get(0))?;
+            assert_eq!(text, "已整理需求\n@美术 制作图标\n@程序 实现网页\n@测试 验收网页");
+            assert_eq!(tx.query_row("SELECT reply_to FROM messages WHERE author_id='planner'", [], |row| row.get::<_, String>(0))?, "request");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn relayed_member_receives_scoped_handoff_without_prior_history_or_other_assignments() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(include_str!("schema.sql")).unwrap();
+        let tx = connection.transaction().unwrap();
+        roles::seed_members(&tx).unwrap();
+        tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [root.path().to_str().unwrap()]).unwrap();
+        tx.execute("INSERT INTO chat_groups(id,project_id,name,topic) VALUES ('group','project','记账网页','')", []).unwrap();
+        for (position, role) in roles::ROLES.iter().enumerate() {
+            tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, i64::try_from(position).unwrap()]).unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO messages(id,group_id,text) VALUES ('old-req','group','旧轮次：搭建项目脚手架');
+             INSERT INTO messages(id,group_id,reply_to,author_id,author_name,text) VALUES ('old-reply','group','old-req','programmer','程序','旧轮次已完成脚手架');
+             INSERT INTO messages(id,group_id,text) VALUES ('req','group','做一个记账网页，支持快速记一笔、月度统计和导出 CSV');
+             INSERT INTO messages(id,group_id,reply_to,author_id,author_name,text) VALUES (
+                 'plan',
+                 'group',
+                 'req',
+                 'planner',
+                 '策划',
+                 '先跑通记账核心闭环，数据放 localStorage。\n@美术，定配色和 5 个分类图标\n@程序，实现记账录入、月度统计和 CSV 导出\n@测试，验证增删改与 CSV 中文编码'
+             );
+             INSERT INTO messages(id,group_id,reply_to,author_id,author_name,text) VALUES (
+                 'art',
+                 'group',
+                 'req',
+                 'artist',
+                 '美术',
+                 '已完成配色和 SVG 图标，路径在 src/assets/icons/'
+             );
+             INSERT INTO reply_jobs(group_id,agent_id,message_id,task) VALUES ('group','programmer','plan','实现记账录入、月度统计和 CSV 导出');
+             INSERT INTO reply_jobs(group_id,agent_id,message_id,task) VALUES ('group','tester','plan','验证增删改与 CSV 中文编码');",
+        ).unwrap();
+
+        let job = claim(&tx, &HashMap::new()).unwrap().unwrap();
+        assert_eq!(job.agent_id, "programmer");
+        assert!(!job.prompt.contains("项目目录："));
+        assert!(!job.prompt.contains("群组背景："));
+        assert!(!job.prompt.contains("旧轮次：搭建项目脚手架"));
+        assert!(!job.prompt.contains("旧轮次已完成脚手架"));
+        assert!(job.prompt.contains("用户原始需求：做一个记账网页，支持快速记一笔、月度统计和导出 CSV"));
+        assert!(job.prompt.contains("策划交办给你的任务：实现记账录入、月度统计和 CSV 导出"));
+        assert!(job.prompt.contains("本轮同事交接："));
+        assert!(job.prompt.contains("- 策划：先跑通记账核心闭环，数据放 localStorage。"));
+        assert!(job.prompt.contains("- 美术：已完成配色和 SVG 图标，路径在 src/assets/icons/"));
+        assert!(!job.prompt.contains("@美术，定配色和 5 个分类图标"));
+        assert!(!job.prompt.contains("验证增删改与 CSV 中文编码"));
+        assert!(job.prompt.contains("本轮已安排："));
+        assert!(job.prompt.contains("美术"));
+        assert!(job.prompt.contains("测试"));
+    }
+
+    #[test]
+    fn first_responder_keeps_recent_prior_summary_without_agent_dispatch_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(include_str!("schema.sql")).unwrap();
+        let tx = connection.transaction().unwrap();
+        roles::seed_members(&tx).unwrap();
+        tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [root.path().to_str().unwrap()]).unwrap();
+        tx.execute("INSERT INTO chat_groups(id,project_id,name,topic) VALUES ('group','project','记账网页','纯前端本地记账')", []).unwrap();
+        for (position, role) in roles::ROLES.iter().enumerate() {
+            tx.execute("INSERT INTO group_members(group_id,agent_id,position) VALUES ('group',?,?)", params![role.id, i64::try_from(position).unwrap()]).unwrap();
+        }
+        tx.execute_batch(
+            "INSERT INTO messages(id,group_id,text) VALUES ('req1','group','@策划 做一个记账网页');
+             INSERT INTO messages(id,group_id,reply_to,author_id,author_name,text) VALUES (
+                 'plan1',
+                 'group',
+                 'req1',
+                 'planner',
+                 '策划',
+                 '第一版包含记账表单与月度汇总。\n@程序 实现第一版'
+             );
+             INSERT INTO messages(id,group_id,text) VALUES ('req2','group','把导出 CSV 的表头改成中文');
+             INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','planner','req2');",
+        ).unwrap();
+
+        let job = claim(&tx, &HashMap::new()).unwrap().unwrap();
+        assert_eq!(job.agent_id, "planner");
+        assert!(job.prompt.contains("群组背景：纯前端本地记账"));
+        assert!(job.prompt.contains("近期群聊背景："));
+        assert!(job.prompt.contains("用户：@策划 做一个记账网页"));
+        assert!(job.prompt.contains("策划：第一版包含记账表单与月度汇总。"));
+        assert!(!job.prompt.contains("@程序 实现第一版"));
+        assert!(job.prompt.contains("用户需求：把导出 CSV 的表头改成中文"));
+    }
+}
