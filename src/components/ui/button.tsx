@@ -10,15 +10,17 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "border-transparent bg-primary text-primary-foreground hover:bg-primary/90",
+          "border-transparent bg-primary text-primary-foreground hover:bg-interaction-hover hover:text-foreground",
         destructive:
           "border-destructive text-destructive hover:bg-destructive/10 focus-visible:outline-destructive",
         outline:
-          "border-border bg-transparent text-foreground hover:bg-secondary",
+          "border-border bg-transparent text-foreground hover:bg-interaction-hover",
+        cancel:
+          "border-border bg-transparent text-foreground hover:bg-interaction-hover/30",
         secondary:
-          "border-input bg-transparent text-muted-foreground hover:bg-secondary hover:text-secondary-foreground",
+          "border-input bg-transparent text-muted-foreground hover:bg-interaction-hover hover:text-secondary-foreground",
         ghost:
-          "border-transparent text-foreground hover:bg-secondary hover:text-secondary-foreground",
+          "border-transparent text-foreground hover:bg-interaction-hover hover:text-secondary-foreground",
         link: "border-transparent text-foreground underline-offset-4 hover:underline",
       },
       size: {
@@ -26,7 +28,7 @@ const buttonVariants = cva(
         sm: "h-10 gap-1.5 px-4 py-2 text-sm",
         lg: "h-14 px-8 py-4",
         icon: "size-12",
-        "icon-sm": "size-9 rounded-[9px] p-0",
+        "icon-sm": "size-9 p-0",
       },
     },
     defaultVariants: {

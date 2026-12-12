@@ -2,9 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Menu, MessagesSquare, X } from "lucide-react";
 
 import { Conversation } from "@/components/chat/conversation";
-import { DeleteDialog, FormDialog, GroupForm, ProjectForm, useDialogState, type GroupFields, type ProjectFields } from "@/components/chat/dialogs";
+import { AddGroupMembersForm, DeleteDialog, FormDialog, GroupForm, ProjectForm, useDialogState, type GroupFields, type ProjectFields } from "@/components/chat/dialogs";
 import { GroupDetails } from "@/components/chat/group-details";
-import { GroupMark } from "@/components/chat/identity";
 import { MemberDirectory } from "@/components/chat/member-directory";
 import { SearchDialog } from "@/components/chat/search-dialog";
 import { Sidebar, type Page } from "@/components/chat/sidebar";
@@ -16,9 +15,11 @@ import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { isMentionStart, type AgentId, type AgentProfile } from "@/lib/chat";
 import { useWorkspace } from "@/lib/workspace";
+import { useUpdates } from "@/lib/updates";
 
 type GroupDialog =
   | { type: "group-form"; id?: string; projectId: string }
+  | { type: "add-group-members"; id: string }
   | { type: "delete-group"; id: string; name: string };
 type ProjectDialog =
   | { type: "project-form"; id?: string }
@@ -27,6 +28,7 @@ type OpenDialog = GroupDialog | ProjectDialog | { type: "groups" } | { type: "se
 
 function App() {
   const store = useWorkspace();
+  const updates = useUpdates();
   const { workspace, change, replyProgress } = store;
   const projects = workspace?.projects ?? [];
   const groups = workspace?.groups ?? [];
@@ -42,7 +44,7 @@ function App() {
   const searchProjectTarget = useRef<string | null>(null);
   const group = groups.find((entry) => entry.id === selected);
   const draft = group?.draft ?? "";
-  const targetGroup = dialog?.type === "group-form" && dialog.id ? groups.find((entry) => entry.id === dialog.id) : undefined;
+  const targetGroup = (dialog?.type === "group-form" || dialog?.type === "add-group-members") && dialog.id ? groups.find((entry) => entry.id === dialog.id) : undefined;
   const targetProject = dialog?.type === "project-form" && dialog.id ? projects.find((entry) => entry.id === dialog.id) : undefined;
   const navigationOpen = dialog?.type === "groups" && dialog.open;
   useLayoutEffect(() => {
@@ -88,6 +90,10 @@ function App() {
 
   async function saveProject(fields: ProjectFields, id?: string) {
     if (await change({ type: "saveProject", ...fields, id })) closeDialog("project-form");
+  }
+
+  async function addGroupMembers(id: string, members: AgentId[]) {
+    if (await change({ type: "addGroupMembers", id, members })) closeDialog("add-group-members");
   }
 
   async function deleteRecord(type: "deleteGroup" | "deleteProject", id: string) {
@@ -173,6 +179,7 @@ function App() {
       groups={groups}
       selected={selected}
       page={page}
+      updateAvailable={updates.report?.available}
       onSelect={selectGroup}
       onSearch={(trigger) => {
         movingFromSheet.current = navigationOpen;
@@ -198,7 +205,8 @@ function App() {
       onNavigate={navigate}
     />
   );
-  const details = group && <GroupDetails group={group} agents={agents} onMention={mention} />;
+  const details = group && <GroupDetails group={group} agents={agents} onMention={mention}
+    onAddMembers={(trigger) => openGroupDialog({ type: "add-group-members", id: group.id }, trigger)} />;
   const navigation = (
     <SheetTrigger asChild>
       <Button type="button" ref={navigationRef} variant="ghost" size="icon-sm" className="hidden max-[760px]:inline-flex" aria-label="打开导航">
@@ -222,13 +230,13 @@ function App() {
         <aside data-navigation="rail" className="min-h-0 min-w-0 border-r border-separator bg-sidebar max-[760px]:hidden" aria-label="侧栏">{sidebar}</aside>
         <main className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1" ref={mainRef} tabIndex={-1}>
           {page === "settings" && (
-            <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)]">
-              <SettingsPage navigation={navigation} dark={workspace.dark} onThemeChange={(dark) => void change({ type: "setTheme", dark })} />
+            <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1 bg-card text-body-sm">
+              <SettingsPage navigation={navigation} dark={workspace.dark} onThemeChange={(dark) => void change({ type: "setTheme", dark })} updates={updates} />
             </div>
           )}
           {page === "members" && (
-            <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)]">
-              <MemberDirectory agents={agents} roles={workspace.roles} groups={groups} navigation={navigation} onSave={saveAgent} onDelete={(id) => change({ type: "deleteAgent", id })} />
+            <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1 bg-card text-body-sm">
+              <MemberDirectory agents={agents} roles={workspace.roles} navigation={navigation} onSave={saveAgent} onDelete={(id) => change({ type: "deleteAgent", id })} />
             </div>
           )}
           <div
@@ -236,10 +244,10 @@ function App() {
             inert={page !== "chat"}
             data-chat={!!group || undefined}
             className={page === "chat"
-              ? "grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] data-[chat=true]:grid-cols-[minmax(0,1fr)_clamp(218px,19vw,284px)] max-sm:data-[chat=true]:grid-cols-1"
+              ? "chat-conversation grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-background text-sm text-foreground data-[chat=true]:grid-cols-[minmax(0,1fr)_clamp(218px,19vw,284px)] max-sm:data-[chat=true]:grid-cols-1"
               : "hidden"}
           >
-            <PageHeader title={group?.name ?? "项目"} navigation={page === "chat" ? navigation : undefined} icon={group && <GroupMark className="size-11" />} />
+            <PageHeader compact title={group?.name ?? "项目"} navigation={page === "chat" ? navigation : undefined} />
             {group ? (
               <>
                 <Conversation key={group.id} group={group} agents={agents} messages={workspace.messages} draft={draft} composerRef={composerRef}
@@ -247,7 +255,7 @@ function App() {
                   onDraft={setDraft} onSend={() => change({ type: "sendMessage", groupId: group.id, text: draft })} onMention={mention}
                   replyProgress={replyProgress}
                   onRetry={(id) => change({ type: "retryJob", id })} onDismissJob={(id) => change({ type: "dismissJob", id })} />
-                <aside className="col-start-2 row-span-full min-h-0 min-w-0 border-l border-separator bg-card/50 max-sm:hidden" aria-label="群组详情">{details}</aside>
+                <aside className="col-start-2 row-span-full min-h-0 min-w-0 border-l border-separator bg-background max-sm:hidden" aria-label="群组详情">{details}</aside>
               </>
             ) : (
               <Empty className="gap-3 rounded-none">
@@ -307,6 +315,13 @@ function App() {
           onCloseAutoFocus={restoreDialogFocus} onConfirm={() => deleteRecord("deleteGroup", dialog.id)}>
           删除「{dialog.name}」及其聊天记录？
         </DeleteDialog>
+      )}
+      {dialog?.type === "add-group-members" && targetGroup && (
+        <FormDialog key={dialog.id} open={dialog.open} title="添加 Bot"
+          onDismiss={() => closeDialog("add-group-members")} onCloseAutoFocus={restoreDialogFocus}>
+          <AddGroupMembersForm group={targetGroup} agents={agents} onAdd={(members) => addGroupMembers(dialog.id, members)}
+            onOpenMembers={() => { dialogOpener.current = null; navigate("members"); }} />
+        </FormDialog>
       )}
     </Sheet>
   );

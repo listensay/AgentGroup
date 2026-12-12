@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy } from "lucide-react";
 
 import type { AgentCatalog, AgentId } from "@/lib/chat";
+import { cn } from "@/lib/utils";
 import { MentionProvider, MentionText } from "./mention-text";
 
 type Alignment = "left" | "center" | "right" | null;
@@ -442,7 +443,7 @@ function ExternalLink({ href, children }: { href: string; children: ReactNode })
     <a
       href={href}
       rel="noreferrer noopener"
-      className="font-medium text-primary underline decoration-primary/50 underline-offset-4 transition-colors hover:decoration-primary focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+      className="font-medium text-foreground underline decoration-foreground/50 underline-offset-4 transition-colors hover:decoration-foreground focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       onClick={(event) => {
         event.preventDefault();
         void openUrl(href).catch(() => {
@@ -491,7 +492,7 @@ function parseInline(text: string, keyPrefix: string): ReactNode[] {
         nodes.push(
           <code
             key={`${keyPrefix}-c-${tokenKey++}`}
-            className="rounded-[5px] border border-separator/80 bg-chat-code-bg px-1.5 py-0.5 font-mono text-[0.875em] text-chat-foreground"
+            className="rounded-sm border border-separator/80 bg-chat-code-bg px-1.5 py-0.5 font-mono text-[0.875em] text-chat-foreground"
           >
             {code}
           </code>,
@@ -665,7 +666,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           type="button"
           onClick={handleCopy}
           aria-label="复制代码"
-          className="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-caption text-chat-muted transition-colors hover:bg-secondary hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-caption text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
           <span>{copied ? "已复制" : "复制"}</span>
@@ -773,7 +774,7 @@ function renderBlocks(blocks: Block[], keyPrefix: string): ReactNode[] {
                   <li key={itemKey} className="-ml-5 flex list-none items-start gap-2">
                     <span
                       aria-hidden="true"
-                      className={`mt-1 inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border text-[11px] leading-none ${
+                      className={`mt-1 inline-flex size-4 shrink-0 items-center justify-center rounded-sm border text-[11px] leading-none ${
                         item.checked
                           ? "border-primary bg-primary text-primary-foreground"
                           : "border-separator bg-background"
@@ -842,10 +843,11 @@ function renderBlocks(blocks: Block[], keyPrefix: string): ReactNode[] {
   });
 }
 
-export function MarkdownContent({ text, members, agents }: {
+export function MarkdownContent({ text, members, agents, className }: {
   text: string;
   members?: AgentId[];
   agents?: AgentCatalog;
+  className?: string;
 }) {
   const parsed = parseBlocks(text);
   const names = members && agents
@@ -853,6 +855,6 @@ export function MarkdownContent({ text, members, agents }: {
     : [];
   const blocks = names.length ? legacyAssignmentBlocks(parsed, names) : parsed;
   if (!blocks.length) return null;
-  const content = <div className="min-w-0 space-y-2 wrap-anywhere text-body leading-[1.7] text-chat-foreground">{renderBlocks(blocks, "md")}</div>;
+  const content = <div className={cn("min-w-0 space-y-2 wrap-anywhere text-body leading-[1.7] text-chat-foreground", className)}>{renderBlocks(blocks, "md")}</div>;
   return members && agents ? <MentionProvider members={members} agents={agents}>{content}</MentionProvider> : content;
 }

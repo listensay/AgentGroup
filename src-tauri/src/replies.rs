@@ -180,13 +180,14 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
 
         let (mut job, turn, request, task, source_message_id, dispatcher_name) = tx.query_row(
             "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
-                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户')
+                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
             |row| {
                 let agent = Agent {
                     name: row.get(2)?,
+                    avatar: row.get(14)?,
                     role: row.get(3)?,
                     cli: row.get(4)?,
                     model: row.get(5)?,
@@ -207,7 +208,7 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
                     writeln!(prompt, "你在「{name}」工作群里是「{}」，负责{}。", agent.name, agent.role)
                         .expect("writing to String cannot fail");
                 }
-                prompt.push_str("像平时工作群里的同事一样自然、简洁地沟通与交接，不写官腔或长篇报告；完成后简要说明做了什么、关键改动和需要下游留意的细节。\n");
+                prompt.push_str("在工作群里自然、简洁地沟通与交接，不写官腔或长篇报告；完成后简要说明做了什么、关键改动和需要下游留意的细节。\n");
                 prompt.push_str("仅在当前工作目录内操作，遵守用户范围限制；单次工具报错时自行排查重试，只有最终无法完成时才停止派发并说明原因。\n");
                 if !topic.trim().is_empty() {
                     writeln!(prompt, "群组背景：{}", topic.trim())
@@ -284,7 +285,7 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
             )?;
         }
         let mut handoff_query = tx.prepare(
-            "SELECT m.id, coalesce(m.author_name,'成员'), m.text FROM messages m
+            "SELECT m.id, coalesce(m.author_name,'Bot'), m.text FROM messages m
              WHERE m.group_id=? AND m.reply_to=?
              ORDER BY m.rowid",
         )?;
@@ -307,16 +308,16 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
             handoff_lines.push(format!("- {author}：{}", truncate_chars(&cleaned, limit)));
         }
         if !handoff_lines.is_empty() {
-            writeln!(job.prompt, "\n本轮同事交接：")?;
+            writeln!(job.prompt, "\n本轮 Bot 交接：")?;
             for line in handoff_lines {
                 writeln!(job.prompt, "{line}")?;
             }
         }
         if !targets.is_empty() {
-            writeln!(job.prompt, "\n可协作派发的同事：\n{targets}")?;
-            job.prompt.push_str("以上是可用成员，不是必须安排的任务清单。仅在当前需求确实需要对应职责时派发具体任务；未派发的成员不参与本轮。无需协作时直接回复，后续阶段的任务在需要交接时再派发。\n");
+            writeln!(job.prompt, "\n可协作派发的 Bot：\n{targets}")?;
+            job.prompt.push_str("以上是可用 Bot，不是必须安排的任务清单。仅在当前需求确实需要对应职责时派发具体任务；未派发的 Bot 不参与本轮。无需协作时直接回复，后续阶段的任务在需要交接时再派发。\n");
             if job.agent_id == "planner" {
-                job.prompt.push_str("先理解用户需求和已有交付，再决定派发对象。修改文字内容不涉及绘图或素材制作时，只安排负责修改的成员，不派发美术；不因成员在群内而为其安排等待任务。\n");
+                job.prompt.push_str("先理解用户需求和已有交付，再决定派发对象。修改文字内容不涉及绘图或素材制作时，只安排负责修改的 Bot，不派发美术；不因 Bot 在群内而为其安排等待任务。\n");
             }
             let mut assigned_query = tx.prepare(
                 "SELECT a.name FROM reply_jobs j
@@ -350,7 +351,7 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
                     assigned_names.join("、")
                 )?;
             }
-            job.prompt.push_str("需要交接任务时，在回复末尾按依赖顺序另起一行，直接使用 @成员名称 具体交代与交付物（每项一行、用上方完整名称、每人只写一次，不加列表符号、代码块或标题；正文里的普通提及不会触发派发）。\n");
+            job.prompt.push_str("需要交接任务时，在回复末尾按依赖顺序另起一行，直接使用 @Bot名称 具体交代与交付物（每项一行、用上方完整名称、每个 Bot 只写一次，不加列表符号、代码块或标题；正文里的普通提及不会触发派发）。\n");
         }
         tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
         return Ok(Some(job));
@@ -445,6 +446,7 @@ pub(crate) async fn generate_group_name(
         path: directory.path().to_owned(),
         agent: Agent {
             name: agent.name.clone(),
+            avatar: agent.avatar,
             role: agent.role.clone(),
             cli: agent.cli.clone(),
             model: agent.model.clone(),
@@ -534,7 +536,7 @@ async fn execute(
             "claude" => { command.arg(&job.prompt); }
             "agy" => {
                 command.arg("--prompt-interactive").arg(format!(
-                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复与需要派发的 @成员任务。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
+                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复与需要派发的 @Bot任务。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
                     job.prompt
                 ));
             }
@@ -751,13 +753,13 @@ impl Reply {
                     tasks.push((id, assignment.task.trim()));
                 }
             } else {
-                write!(text, "任务未派发（成员不在群内）：{}", assignment.task.trim())?;
+                write!(text, "任务未派发（Bot 不在群内）：{}", assignment.task.trim())?;
             }
         }
         let message_id: String = tx.query_row(
-            "INSERT INTO messages(group_id,reply_to,author_id,author_name,author_role,author_cli,author_model,text)
-             VALUES (?,?,?,?,?,?,?,?) RETURNING id",
-            params![job.group_id, job.request_id, job.agent_id, job.agent.name, job.agent.role, job.agent.cli, model, text],
+            "INSERT INTO messages(group_id,reply_to,author_id,author_name,author_role,author_cli,author_model,text,author_avatar)
+             VALUES (?,?,?,?,?,?,?,?,?) RETURNING id",
+            params![job.group_id, job.request_id, job.agent_id, job.agent.name, job.agent.role, job.agent.cli, model, text, job.agent.avatar],
             |r| r.get(0),
         )?;
         if let Some(terminal) = terminal {
@@ -892,6 +894,7 @@ mod tests {
         let terminal = terminals.finished_snapshot(job.id).await.unwrap();
         assert_eq!(serde_json::to_value(&terminal).unwrap()["closed"], true);
         let reply = Reply::parse("已完成".into(), "programmer", &job.members).unwrap();
+        assert!(job.agent.avatar.is_some());
         let reply_id = database.transaction(|tx| {
             reply.save(tx, &job, Some("gpt-5.4"), Some(&terminal))?;
             assert_eq!(tx.query_row("SELECT count(*) FROM reply_jobs", [], |row| row.get::<_, i64>(0))?, 0);
@@ -917,6 +920,10 @@ mod tests {
             assert_eq!(
                 tx.query_row("SELECT author_model FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, Option<String>>(0))?,
                 Some("gpt-5.4".to_owned()),
+            );
+            assert_eq!(
+                tx.query_row("SELECT author_avatar FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, Option<u16>>(0))?,
+                job.agent.avatar,
             );
             tx.execute("DELETE FROM chat_groups WHERE id='group'", [])?;
             assert!(crate::terminal::saved_snapshot(tx, job.id)?.is_none());
@@ -1008,7 +1015,7 @@ mod tests {
             assert!(!job.prompt.contains("项目目录："));
             assert!(!job.prompt.contains(&job.path.display().to_string()));
             assert!(job.prompt.contains("当前工作目录"));
-            assert!(job.prompt.contains("像平时工作群里的同事一样"));
+            assert!(job.prompt.contains("在工作群里自然、简洁地沟通与交接"));
             assert!(job.prompt.contains("自行排查重试"));
             assert!(!job.prompt.contains("临时目录"));
             assert!(!job.prompt.contains("agentgroup_files"));
@@ -1055,7 +1062,7 @@ mod tests {
     fn ordinary_mentions_and_code_examples_do_not_dispatch() {
         for text in [
             "请 @程序 处理网页。",
-            "成员包括 @程序 和 @测试。",
+            "Bot 包括 @程序 和 @测试。",
             "@程序",
             "@程序员 实现网页",
             "@程序实现网页",
@@ -1168,7 +1175,7 @@ mod tests {
             let job = claim(tx, &HashMap::new())?.unwrap();
             assert_eq!(job.agent_id, "planner");
             assert!(job.prompt.contains("@美术："));
-            assert!(job.prompt.contains("直接使用 @成员名称"));
+            assert!(job.prompt.contains("直接使用 @Bot名称"));
             assert!(job.prompt.contains("本轮已安排："));
             assert!(!job.prompt.contains("已有任务："));
             assert!(!job.prompt.contains("```agentgroup-tasks"));
@@ -1229,7 +1236,7 @@ mod tests {
         assert!(!job.prompt.contains("旧轮次已完成脚手架"));
         assert!(job.prompt.contains("用户原始需求：做一个记账网页，支持快速记一笔、月度统计和导出 CSV"));
         assert!(job.prompt.contains("策划交办给你的任务：实现记账录入、月度统计和 CSV 导出"));
-        assert!(job.prompt.contains("本轮同事交接："));
+        assert!(job.prompt.contains("本轮 Bot 交接："));
         assert!(job.prompt.contains("- 策划：先跑通记账核心闭环，数据放 localStorage。"));
         assert!(job.prompt.contains("- 美术：已完成配色和 SVG 图标，路径在 src/assets/icons/"));
         assert!(!job.prompt.contains("@美术，定配色和 5 个分类图标"));

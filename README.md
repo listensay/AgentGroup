@@ -1,17 +1,18 @@
 # AgentGroup
 
-AgentGroup 是一款桌面 AI 群聊应用。每个项目关联一个本机目录，群组成员通过绑定的 CLI 在该目录中处理消息。Rust 后端将项目、成员、群组、消息、草稿和回复队列保存在应用数据目录的 `workspace.sqlite3` 中。
+AgentGroup 是一款桌面 AI 群聊应用。每个项目关联一个本机目录，群组中的 Bot 通过绑定的 CLI 在该目录中处理消息。Rust 后端将项目、Bot、群组、消息、草稿和回复队列保存在应用数据目录的 `workspace.sqlite3` 中。
 
 ## 功能特性
 
 | 功能 | 使用方式 |
 | --- | --- |
 | 项目与群组 | 选择本机目录创建项目，在项目下填写需求创建群组。群助手AI 自动生成群名，支持搜索、编辑、删除和群组置顶 |
-| AI 成员 | 新增成员，设置名称和角色，绑定 Codex CLI、Claude Code CLI 或 Agy CLI，可选择本机 CLI 提供的模型 |
-| 群聊 | 需求先交给策划，按需派发给其他成员，仅已派发的成员进入回复队列。使用 `@成员名称` 可指定回复者和派发任务，提及以标签显示。草稿按群组保存 |
-| 回复队列 | 成员加载状态显示在名字下方，支持重试或移除失败任务 |
-| CLI 终端 | 在成员聊天气泡中操作 CLI，保留终端颜色、代码和 diff 高亮，支持输入与停止执行。执行失败后停止本次请求的后续任务 |
+| Bot管理 | 新增或编辑 Bot，设置头像、名称和职责，绑定 Codex CLI、Claude Code CLI 或 Agy CLI，可选择本机 CLI 提供的模型。内置 100 个头像，默认 Bot 首次使用时随机分配 |
+| 群聊 | 需求先交给策划，按需派发给其他 Bot，仅已派发的 Bot 进入回复队列。使用 `@Bot名称` 可指定回复者和派发任务，提及以标签显示。草稿按群组保存 |
+| 回复队列 | Bot 加载状态显示在名字下方，支持重试或移除失败任务 |
+| CLI 终端 | 在 Bot 聊天气泡中操作 CLI，保留终端颜色、代码和 diff 高亮，支持输入与停止执行。执行失败后停止本次请求的后续任务 |
 | 设置 | 切换浅色或深色主题，检测本机 CLI 的安装状态 |
+| 软件更新 | 启动后及每 6 小时检查 GitHub 正式版本，有更新时在设置菜单显示蓝点；支持手动检查、下载安装包和查看更新记录 |
 
 ## 技术栈
 
@@ -36,9 +37,11 @@ npm ci
 npm run dev
 ```
 
-1. 打开「AI 成员」，配置默认成员的 CLI，或新增成员。
+开发版以 `AgentGroup Dev` 运行，使用独立的数据目录，可与生产版同时运行。
+
+1. 打开「Bot管理」，配置默认 Bot 的 CLI，或新增 Bot。
 2. 新建项目，选择要由 CLI 处理的项目目录。
-3. 在项目下填写需求创建群组。需求作为首条消息发送，并作为临时群名；群助手AI 完成命名后自动更新群名。可通过编辑群组调整名称和成员。
+3. 在项目下填写需求创建群组。需求作为首条消息发送，并作为临时群名；群助手AI 完成命名后自动更新群名。可通过编辑群组调整名称和 Bot，或点击群组右侧的「+」添加 Bot。
 
 ## 构建
 
@@ -48,11 +51,17 @@ npm run build
 
 当前平台的桌面应用和安装包输出到 `src-tauri/target/release/bundle/`。
 
+## 版本发布
+
+更新记录统一维护在 [`CHANGELOG.md`](CHANGELOG.md)，版本标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，最新版本放在最前。应用内置该文件，支持离线查看历史记录；GitHub Release 说明从对应版本条目提取。
+
+同步更新 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号及锁文件后，推送对应的 `vX.Y.Z` 标签。GitHub Actions 会构建 macOS（Apple Silicon、Intel）、Windows x64 和 Linux x64 安装包，并创建 Release 草稿。检查安装包后发布 Release，应用即可检测新版本，预发布版本不参与检查。
+
 ## 开发入口
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/components/chat/` | 项目导航、成员管理和对话界面 |
+| `src/components/chat/` | 项目导航、Bot管理和对话界面 |
 | `src/lib/workspace.ts` | 桌面 IPC、工作区刷新与草稿保存 |
 | `src/components/ui/`、`src/index.css` | 界面组件、Tailwind 入口与主题变量 |
 | `src-tauri/src/schema.sql`、`src-tauri/src/database.rs` | SQLite 表结构和工作区读写 |

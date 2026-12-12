@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { invoke } from "@tauri-apps/api/core";
 import { Pencil, Plus, Settings2, Trash2 } from "lucide-react";
 
-import { PageHeader } from "@/components/page-header";
 import { SearchInput } from "@/components/search-input";
 import { Button } from "@/components/ui/button";
 import { DialogClose, DialogFooter } from "@/components/ui/dialog";
@@ -15,10 +14,12 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cliName, cliTools, type CliId } from "@/lib/cli";
-import { agentsByName, type AgentCatalog, type AgentId, type AgentProfile, type Group, type MemberRole } from "@/lib/chat";
+import { randomAvatar } from "@/lib/avatars";
+import { agentsByName, type AgentCatalog, type AgentId, type AgentProfile, type MemberRole } from "@/lib/chat";
 import { DeleteDialog, FormDialog, useDialogState, usePendingAction } from "./dialogs";
 import { CliIdentity, MemberIdentity } from "./identity";
 import { MemberWorkbench } from "./member-workbench";
+import { AvatarPicker } from "./avatar-picker";
 
 type MemberDialog = { type: "form"; id?: AgentId } | { type: "workbench"; id: AgentId } | { type: "delete"; id: AgentId; name: string };
 type CliModel = { id: string; name: string };
@@ -35,6 +36,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
   const profile = id ? agents[id] : undefined;
   const { busy, run } = usePendingAction();
   const [name, setName] = useState(profile?.name ?? "");
+  const [avatar, setAvatar] = useState(() => profile?.avatar ?? randomAvatar());
   const [role, setRole] = useState(profile?.role ?? "");
   const [cli, setCli] = useState<CliId>(profile?.cli ?? "codex");
   const [model, setModel] = useState(profile?.model ?? "");
@@ -69,6 +71,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
     if (!canSave) return;
     void run(() => onSave({
       name: name.trim(),
+      avatar,
       role: role.trim(),
       cli,
       model: model || undefined,
@@ -77,14 +80,15 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
 
   return (
     <form className="grid min-w-0 gap-4" onSubmit={submit}>
+      <AvatarPicker value={avatar} onChange={setAvatar} disabled={busy} />
       <Field data-invalid={duplicate || undefined}>
-        <FieldLabel htmlFor={`${formId}-name`}>成员名称</FieldLabel>
+        <FieldLabel htmlFor={`${formId}-name`}>Bot名称</FieldLabel>
         <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-name`} required maxLength={40} value={name} onChange={(event) => setName(event.target.value)}
           aria-invalid={duplicate || undefined} aria-describedby={duplicate ? `${formId}-error` : undefined} />
-        {duplicate && <FieldError id={`${formId}-error`}>成员名称已存在</FieldError>}
+        {duplicate && <FieldError id={`${formId}-error`}>Bot名称已存在</FieldError>}
       </Field>
       <Field>
-        <FieldLabel htmlFor={`${formId}-role`}>{preset ? "专长" : "角色职责"}</FieldLabel>
+        <FieldLabel htmlFor={`${formId}-role`}>{preset ? "专长" : "Bot职责"}</FieldLabel>
         <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-role`} required maxLength={60} value={role} onChange={(event) => setRole(event.target.value)} />
       </Field>
       {preset && <div className="grid gap-1 text-body-sm"><strong className="font-medium">{preset.name}职责</strong>
@@ -94,7 +98,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
         <RadioGroup aria-labelledby={`${formId}-cli`} className="gap-2" value={cli}
           onValueChange={(value) => { setCli(value as CliId); setModel(""); }}>
           {cliTools.map(({ command, name: toolName }) => (
-            <Label key={command} htmlFor={`${formId}-${command}`} className="cursor-pointer justify-start gap-3 rounded-nav border border-separator px-3 py-2.5 has-data-[state=checked]:border-primary has-data-[state=checked]:bg-secondary">
+            <Label key={command} htmlFor={`${formId}-${command}`} className="cursor-pointer justify-start gap-3 rounded-nav border border-transparent px-3 py-2.5 transition-colors hover:bg-interaction-hover/20 has-data-[state=checked]:bg-interaction-hover/45 has-data-[state=checked]:hover:bg-interaction-hover/45">
               <RadioGroupItem id={`${formId}-${command}`} value={command} />
               <span className="flex flex-1 items-center justify-between gap-3"><strong className="font-medium">{toolName}</strong><code className="text-caption text-muted-foreground">{command}</code></span>
             </Label>
@@ -118,8 +122,8 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
         </div>
       </Field>
       <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
-        <Button type="submit" size="sm" disabled={busy || !canSave}>{id ? "保存" : "新增成员"}</Button>
+        <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
+        <Button type="submit" size="sm" disabled={busy || !canSave}>{id ? "保存" : "新增 Bot"}</Button>
       </DialogFooter>
     </form>
   );
@@ -128,13 +132,12 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
 interface DirectoryProps {
   agents: AgentCatalog;
   roles: MemberRole[];
-  groups: Group[];
   navigation: ReactNode;
   onSave: (profile: AgentProfile, id?: AgentId) => Promise<boolean>;
   onDelete: (id: AgentId) => Promise<boolean>;
 }
 
-export function MemberDirectory({ agents, roles, groups, navigation, onSave, onDelete }: DirectoryProps) {
+export function MemberDirectory({ agents, roles, navigation, onSave, onDelete }: DirectoryProps) {
   const [query, setQuery] = useState("");
   const { dialog, showDialog, closeDialog } = useDialogState<MemberDialog>();
   const opener = useRef<HTMLButtonElement>(null);
@@ -158,22 +161,24 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
 
   return (
     <>
-      <PageHeader title="AI 成员" navigation={navigation}>
-        <Button ref={addButton} type="button" size="sm" className="ml-auto"
-          onClick={(event) => open({ type: "form" }, event.currentTarget)}>
-          <Plus aria-hidden="true" /> 新增成员
-        </Button>
-      </PageHeader>
-      <ScrollArea className="min-h-0" viewportProps={{ role: "region", "aria-label": "成员列表" }}>
-        <div className="mx-auto max-w-[1060px] px-inset py-7">
-          <SearchInput className="mb-5 max-w-xs" label="搜索成员、角色、CLI 或模型" value={query} onChange={setQuery} />
+      <ScrollArea className="min-h-0 min-w-0" viewportProps={{ role: "region", "aria-label": "Bot列表" }}>
+        <div className="mx-auto max-w-[1060px] px-inset py-5">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {navigation}
+              <SearchInput className="max-w-xs" label="搜索 Bot、CLI 或模型" value={query} onChange={setQuery} />
+            </div>
+            <Button ref={addButton} type="button" size="sm"
+              onClick={(event) => open({ type: "form" }, event.currentTarget)}>
+              <Plus aria-hidden="true" /> 新增 Bot
+            </Button>
+          </div>
           {matches.length ? (
-            <Table className="min-w-[36rem] table-fixed bg-card [&_tr]:border-separator [&_th]:px-4 [&_td]:px-4" aria-label="AI 成员">
-              <TableHeader className="bg-secondary">
+            <Table className="min-w-[36rem] table-fixed bg-card [&_tr]:border-separator [&_th]:px-4 [&_td]:px-4" aria-label="Bot列表">
+              <TableHeader className="bg-background">
                 <TableRow>
-                  <TableHead scope="col" className="w-[30%]">成员</TableHead>
+                  <TableHead scope="col" className="w-[30%]">Bot</TableHead>
                   <TableHead scope="col">CLI / 模型</TableHead>
-                  <TableHead scope="col">所在群组</TableHead>
                   <TableHead scope="col" className="w-36 text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
@@ -181,12 +186,9 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
                 {matches.map(([id, agent]) => (
                   <TableRow key={id}>
                     <TableHead scope="row" className="whitespace-normal">
-                      <div className="flex items-center gap-2.5 py-2"><MemberIdentity name={agent.name} role={agent.role} /></div>
+                      <div className="flex items-center gap-2.5 py-2"><MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} /></div>
                     </TableHead>
                     <TableCell><div className="grid gap-1 whitespace-normal wrap-anywhere"><CliIdentity cli={agent.cli} /><small className="text-caption text-muted-foreground">{agent.model ?? "CLI 默认"}</small></div></TableCell>
-                    <TableCell className="whitespace-normal wrap-anywhere">
-                      {groups.filter((group) => group.members.includes(id)).map((room) => room.name).join("、") || "暂无群组"}
-                    </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-1">
                         <Tooltip>
@@ -194,14 +196,14 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
                             <Button type="button" variant="ghost" size="icon-sm" aria-label={`${agent.name}的工作台`}
                               onClick={(event) => open({ type: "workbench", id }, event.currentTarget)}><Settings2 aria-hidden="true" /></Button>
                           </TooltipTrigger>
-                          <TooltipContent>成员工作台</TooltipContent>
+                          <TooltipContent>Bot工作台</TooltipContent>
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <Button type="button" variant="ghost" size="icon-sm" aria-label={`编辑 ${agent.name}`}
                               onClick={(event) => open({ type: "form", id }, event.currentTarget)}><Pencil aria-hidden="true" /></Button>
                           </TooltipTrigger>
-                          <TooltipContent>编辑成员</TooltipContent>
+                          <TooltipContent>编辑 Bot</TooltipContent>
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -210,7 +212,7 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
                               <Trash2 aria-hidden="true" />
                             </Button>
                           </TooltipTrigger>
-                          <TooltipContent>删除成员</TooltipContent>
+                          <TooltipContent>删除 Bot</TooltipContent>
                         </Tooltip>
                       </div>
                     </TableCell>
@@ -218,11 +220,11 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
                 ))}
               </TableBody>
             </Table>
-          ) : <Empty role="status"><EmptyDescription>{search ? "未找到成员" : "暂无 AI 成员"}</EmptyDescription></Empty>}
+          ) : <Empty role="status"><EmptyDescription>{search ? "未找到 Bot" : "暂无 Bot"}</EmptyDescription></Empty>}
         </div>
       </ScrollArea>
       {dialog?.type === "form" && (
-        <FormDialog open={dialog.open} title={dialog.id ? "编辑成员" : "新增成员"}
+        <FormDialog open={dialog.open} title={dialog.id ? "编辑 Bot" : "新增 Bot"}
           onDismiss={() => closeDialog("form")} onCloseAutoFocus={restoreFocus}>
           <MemberForm key={dialog.id ?? "new-member"} agents={agents} id={dialog.id} preset={roles.find((role) => role.id === dialog.id)} onSave={async (profile) => {
             if (!await onSave(profile, dialog.id)) return;
@@ -237,10 +239,10 @@ export function MemberDirectory({ agents, roles, groups, navigation, onSave, onD
         </FormDialog>
       )}
       {dialog?.type === "delete" && (
-        <DeleteDialog open={dialog.open} title="删除成员" onDismiss={() => closeDialog("delete")} onCloseAutoFocus={restoreFocus} onConfirm={async () => {
+        <DeleteDialog open={dialog.open} title="删除 Bot" onDismiss={() => closeDialog("delete")} onCloseAutoFocus={restoreFocus} onConfirm={async () => {
           if (await onDelete(dialog.id)) closeDialog("delete");
         }}>
-          从成员列表和所在群组中删除「{dialog.name}」？
+          从列表和所在群组中删除「{dialog.name}」？
         </DeleteDialog>
       )}
     </>

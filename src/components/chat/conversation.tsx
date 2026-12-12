@@ -1,11 +1,14 @@
-import { Fragment, Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, MessageSquare } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
+import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
+import { Message as MessageRow, MessageAvatar, MessageContent, MessageFooter } from "@/components/ui/message";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -27,6 +30,13 @@ import { MarkdownContent } from "./markdown";
 import { MentionText } from "./mention-text";
 
 const ReplyTerminal = lazy(() => import("./reply-terminal").then((module) => ({ default: module.ReplyTerminal })));
+
+function LoadingMarker({ children, label }: { children: string; label?: string }) {
+  return <Marker role="status" aria-label={label} className="text-sm">
+    <MarkerIcon><Spinner aria-hidden="true" /></MarkerIcon>
+    <MarkerContent>{children}</MarkerContent>
+  </Marker>;
+}
 
 type RoleBadgeVariant = "blue" | "teal" | "pink" | "green" | "orange" | "purple";
 
@@ -119,27 +129,24 @@ function TerminalPanel({ jobId, active, label }: { jobId: number; active: boolea
           <button
             type="button"
             aria-label={label}
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm text-body-sm leading-none font-medium text-chat-muted transition-colors hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-4 focus-visible:outline-ring"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm text-sm leading-none font-medium text-chat-muted transition-colors hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-4 focus-visible:outline-ring"
           >
             <span>终端</span>
             <ChevronRight aria-hidden="true" className="size-4 shrink-0 transition-transform duration-150 group-data-[state=open]/terminal:rotate-90" />
           </button>
         </CollapsibleTrigger>
         {active && (
-          <span className="inline-flex h-7 items-center gap-1.5 text-caption leading-none text-chat-muted">
-            <Spinner className="size-3.5" aria-hidden="true" />
-            <span>执行中</span>
-          </span>
+          <div className="w-fit"><LoadingMarker>执行中</LoadingMarker></div>
         )}
       </div>
       <CollapsibleContent forceMount={active || undefined} className="mt-2.5 data-[state=closed]:hidden">
-        <Suspense fallback={<Spinner aria-label="加载终端" />}><ReplyTerminal jobId={jobId} active={active} label={label} /></Suspense>
+        <Suspense fallback={<LoadingMarker>加载终端</LoadingMarker>}><ReplyTerminal jobId={jobId} active={active} label={label} /></Suspense>
       </CollapsibleContent>
     </Collapsible>
   );
 }
 
-function AvatarMenu({ name, onMention }: { name: string; onMention: () => void }) {
+function AvatarMenu({ name, avatar, onMention }: { name: string; avatar?: number | null; onMention: () => void }) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -155,9 +162,9 @@ function AvatarMenu({ name, onMention }: { name: string; onMention: () => void }
       setOpen(next);
     }}>
       <ContextMenuTrigger asChild activateOnKeyboardClick>
-        <Button ref={trigger} type="button" variant="ghost" size="icon-sm" className="size-10 rounded-full border-0 p-0"
+        <Button ref={trigger} type="button" variant="ghost" size="icon-sm" className="size-[34px] rounded-full border-0 p-0"
           aria-label={label} aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}>
-          <Avatar className="size-10" />
+          <Avatar avatar={avatar} className="size-[34px]" />
         </Button>
       </ContextMenuTrigger>
       <ContextMenuContent id={id} aria-label={label} className="max-w-64" collisionPadding={6}
@@ -176,31 +183,59 @@ interface JobActions {
   onDismissJob: (id: number) => Promise<boolean>;
 }
 
-function JobActivity({ job, name, model, badgeVariant, onRetry, onDismissJob }: JobActions & {
-  job: ReplyJob; name: string; model: string; badgeVariant: RoleBadgeVariant;
+function MessageMetadata({ name, model, badgeVariant, own = false, children }: {
+  name: string; model: string; badgeVariant?: RoleBadgeVariant; own?: boolean; children?: ReactNode;
+}) {
+  return <MessageFooter className="min-h-[22px] flex-wrap gap-x-2 gap-y-1 text-sm wrap-anywhere">
+    {!own && <>
+      <Badge variant={badgeVariant ?? "secondary"} className="min-w-0 max-w-full whitespace-normal px-1.5 py-0.5 text-sm font-medium tracking-normal">{name}</Badge>
+      {model && <span className="min-w-0">{model}</span>}
+    </>}
+    {children}
+  </MessageFooter>;
+}
+
+function ConversationMessage({ avatar, terminal, metadata, actions, own = false, status, children }: {
+  avatar?: ReactNode; terminal?: ReactNode; metadata: ReactNode; actions?: ReactNode;
+  own?: boolean; status?: ReplyJob["status"]; children: ReactNode;
+}) {
+  const column = own ? "col-start-1" : "col-start-2";
+  const bodyRow = terminal ? "row-start-2" : "row-start-1";
+  return <MessageRow role="article" align={own ? "end" : "start"} data-own={own} data-job-status={status}
+    className={`grid gap-x-2 gap-y-2.5 ${own ? "grid-cols-1" : "grid-cols-[34px_minmax(0,1fr)]"}`}>
+    {!own && <MessageAvatar className={`col-start-1 ${bodyRow} self-end overflow-visible group-has-data-[slot=message-footer]/message:translate-y-0`}>
+      {avatar}
+    </MessageAvatar>}
+    <MessageContent className="contents">
+      {terminal && <div className={`${column} row-start-1 min-w-0`}>{terminal}</div>}
+      <div data-slot="message-body" className={`${column} ${bodyRow} flex min-w-0 ${own ? "justify-end" : ""}`}>{children}</div>
+      <div className={`${column} ${terminal ? "row-start-3" : "row-start-2"} min-w-0`}>{metadata}</div>
+      {actions && <div className={`${column} ${terminal ? "row-start-4" : "row-start-3"} min-w-0`}>{actions}</div>}
+    </MessageContent>
+  </MessageRow>;
+}
+
+function JobActivity({ job, name, avatar, model, badgeVariant, onRetry, onDismissJob }: JobActions & {
+  job: ReplyJob; name: string; avatar?: number | null; model: string; badgeVariant: RoleBadgeVariant;
 }) {
   const { busy, run } = usePendingAction();
   const terminal = job.status === "running" || job.status === "failed" && job.error !== "前序任务执行失败，后续任务已停止";
   return (
-    <article data-job-status={job.status} className="flex min-w-0 items-start gap-2.5">
-      <Avatar className="size-10" />
-      <div className={`flex min-w-0 flex-col items-start gap-1.5 ${terminal ? "w-[calc(100%-3.125rem)] max-w-[52rem]" : "max-w-[min(86%,46rem)]"}`}>
-        <div className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 text-caption wrap-anywhere text-chat-muted">
-          <Badge variant={badgeVariant} className="inline-flex h-6 items-center justify-center px-2.5 py-0 text-body-sm leading-none font-medium tracking-normal text-chat-foreground">{name}</Badge>
-          <strong className="inline-flex h-6 items-center text-body-sm leading-none font-semibold text-chat-foreground">{model}</strong>
-          {job.status === "failed" && <span className="inline-flex h-6 items-center leading-none">执行失败</span>}
-        </div>
-        {terminal && <TerminalPanel jobId={job.id} active={job.status === "running"} label={`${name}的终端`} />}
-        {job.status === "queued" && <Spinner className="mt-1 mb-2.5 size-5 text-chat-muted" aria-label={`${name}加载中`} />}
-        {job.status === "failed" && <div aria-live="polite" className="max-w-full rounded-cards border border-separator bg-card px-4.5 py-3.5 text-body leading-[1.7] whitespace-pre-wrap wrap-anywhere text-chat-foreground">
-          <p role="alert" className="text-destructive">{job.error ?? "执行失败"}</p>
-        </div>}
-        {job.status === "failed" && <div className="flex flex-wrap gap-2">
+    <ConversationMessage status={job.status} avatar={<Avatar avatar={avatar} className="size-[34px]" />}
+      terminal={terminal && job.status === "failed" ? <TerminalPanel jobId={job.id} active={false} label={`${name}的终端`} /> : undefined}
+      metadata={<MessageMetadata name={name} model={model} badgeVariant={badgeVariant}>
+          {job.status === "failed" && <span>执行失败</span>}
+        </MessageMetadata>}
+      actions={job.status === "failed" && <div className="flex flex-wrap gap-2 px-3">
           {job.error !== "前序任务执行失败，后续任务已停止" && <Button type="button" size="sm" variant="outline" className="h-8 px-2" disabled={busy} aria-label={`重试 ${name} 的回复`} onClick={() => void run(() => onRetry(job.id))}>重试</Button>}
           <Button type="button" size="sm" variant="ghost" className="h-8 px-2" disabled={busy} aria-label={`移除 ${name} 的失败任务`} onClick={() => void run(() => onDismissJob(job.id))}>移除</Button>
-        </div>}
-      </div>
-    </article>
+        </div>}>
+      {job.status === "queued" && <LoadingMarker label={`${name}加载中`}>加载中</LoadingMarker>}
+      {job.status === "running" && <TerminalPanel jobId={job.id} active label={`${name}的终端`} />}
+      {job.status === "failed" && <Bubble variant="secondary">
+        <BubbleContent className="border-0"><p role="alert" className="whitespace-pre-wrap wrap-anywhere text-destructive">{job.error ?? "执行失败"}</p></BubbleContent>
+      </Bubble>}
+    </ConversationMessage>
   );
 }
 
@@ -210,33 +245,23 @@ function ChatMessage({ message, model, badgeVariant, mentionName, members, agent
 }) {
   const { authorId, authorName, text, at, terminalId } = message;
   const own = authorName === null;
+  const avatar = (authorId ? agents[authorId]?.avatar : undefined) ?? message.authorAvatar;
   return (
-    <article data-own={own} className="group/message flex min-w-0 items-start gap-2.5 data-[own=true]:flex-row-reverse">
-      {authorId && mentionName
-        ? <AvatarMenu name={mentionName} onMention={() => onMention(authorId)} />
-        : <Avatar own={own} className="size-10" />}
-      <div className={`flex min-w-0 flex-col items-start gap-1.5 group-data-[own=true]/message:items-end ${terminalId != null ? "w-[calc(100%-3.125rem)] max-w-[52rem]" : "max-w-[min(86%,46rem)]"}`}>
-        <div className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 text-caption wrap-anywhere text-chat-muted group-data-[own=true]/message:flex-row-reverse">
-          {own ? (
-            <strong className="inline-flex h-6 items-center text-body-sm leading-none font-semibold text-chat-foreground">{SELF_NAME}</strong>
-          ) : (
-            <>
-              <Badge variant={badgeVariant ?? "secondary"} className="inline-flex h-6 items-center justify-center px-2.5 py-0 text-body-sm leading-none font-medium tracking-normal text-chat-foreground">{authorName}</Badge>
-              {model && <strong className="inline-flex h-6 items-center text-body-sm leading-none font-semibold text-chat-foreground">{model}</strong>}
-            </>
-          )}
-          <time dateTime={new Date(at).toISOString()} className="inline-flex h-6 items-center leading-none tabular-nums">{timeLabel(at)}</time>
-        </div>
-        {terminalId != null && <TerminalPanel jobId={terminalId} active={false} label={`${authorName ?? SELF_NAME}的终端`} />}
-        {own ? (
-          <p className="max-w-full rounded-cards border border-separator bg-secondary px-4.5 py-3.5 text-body leading-[1.7] whitespace-pre-wrap wrap-anywhere text-chat-foreground"><MentionText text={text} members={members} agents={agents} /></p>
-        ) : (
-          <div className="max-w-full rounded-cards border border-separator bg-card px-4.5 py-3.5 text-body leading-[1.7] text-chat-foreground">
-            <MarkdownContent text={text} members={members} agents={agents} />
-          </div>
-        )}
-      </div>
-    </article>
+    <ConversationMessage own={own}
+      avatar={own ? undefined : authorId && mentionName
+          ? <AvatarMenu name={mentionName} avatar={avatar} onMention={() => onMention(authorId)} />
+          : <Avatar avatar={avatar} className="size-[34px]" />}
+      terminal={terminalId != null ? <TerminalPanel jobId={terminalId} active={false} label={`${authorName ?? SELF_NAME}的终端`} /> : undefined}
+      metadata={<MessageMetadata name={authorName ?? SELF_NAME} model={model} badgeVariant={badgeVariant} own={own}>
+          <time dateTime={new Date(at).toISOString()} className="shrink-0 tabular-nums">{timeLabel(at)}</time>
+        </MessageMetadata>}>
+        <Bubble variant={own ? "default" : "secondary"} align={own ? "end" : "start"}>
+          <BubbleContent className="border-0">
+            {own ? <p className="whitespace-pre-wrap wrap-anywhere"><MentionText text={text} members={members} agents={agents} /></p>
+              : <MarkdownContent text={text} members={members} agents={agents} className="text-[14px] leading-relaxed [&_*]:text-[14px] [&_p]:leading-relaxed" />}
+          </BubbleContent>
+        </Bubble>
+    </ConversationMessage>
   );
 }
 
@@ -274,7 +299,7 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
   }, [visible, messages.length, group.jobs, draft, replyProgress]);
 
   return (
-    <section className="col-start-1 row-start-2 flex min-h-0 min-w-0 flex-col" aria-label={`${group.name}的对话`}>
+    <section className="chat-conversation col-start-1 row-start-2 flex min-h-0 min-w-0 flex-col bg-background text-foreground" aria-label={`${group.name}的对话`}>
       <ScrollArea className="min-h-0 flex-1" viewportProps={{ ref: logRef, onScroll: (event) => {
         const log = event.currentTarget;
         if (log.clientHeight === 0) return;
@@ -288,7 +313,7 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
               if (!agent) return null;
               const jobModel = agent.model || agent.defaultModel || cliName(agent.cli);
               const jobBadge = resolveRoleBadge(roleBadges, job.agentId, agent.name);
-              return <JobActivity key={`job:${job.id}`} job={job} name={agent.name} model={jobModel} badgeVariant={jobBadge}
+              return <JobActivity key={`job:${job.id}`} job={job} name={agent.name} avatar={agent.avatar} model={jobModel} badgeVariant={jobBadge}
                 onRetry={onRetry} onDismissJob={onDismissJob} />;
             }
             const { message } = entry;
@@ -304,7 +329,7 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
               : resolveRoleBadge(roleBadges, message.authorId, message.authorName);
             return (
               <Fragment key={message.id}>
-                {newDay && <div className="flex items-center gap-3 text-caption text-muted-foreground before:h-px before:flex-1 before:bg-separator after:h-px after:flex-1 after:bg-separator">{dayLabel(message.at)}</div>}
+                {newDay && <Marker variant="separator"><MarkerContent>{dayLabel(message.at)}</MarkerContent></Marker>}
                 <ChatMessage message={message} model={messageModel} badgeVariant={messageBadge} members={members} agents={mentionAgents}
                   onMention={onMention} mentionName={message.authorId && group.members.includes(message.authorId) ? agents[message.authorId]?.name : undefined} />
               </Fragment>

@@ -79,7 +79,7 @@ fn provider_config() -> DbResult<toml::Table> {
 impl Workbench {
     pub fn member(app: &AppHandle, id: &str, cli: &str) -> Result<Self, String> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err("成员无效".into());
+            return Err("Bot 无效".into());
         }
         let home = app
             .path()
@@ -95,7 +95,7 @@ impl Workbench {
                 |r| r.get(0),
             )?;
             if !exists {
-                return Err("成员已不存在".into());
+                return Err("Bot 已不存在".into());
             }
             Self::open(home, cli)
         })

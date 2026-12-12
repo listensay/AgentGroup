@@ -5,6 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 
 import { Button } from "@/components/ui/button";
+import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Spinner } from "@/components/ui/spinner";
 
 interface TerminalFrame {
@@ -76,7 +77,7 @@ export function ReplyTerminal({ jobId, active, label }: { jobId: number; active:
     const pending = new Map<number, TerminalFrame>();
     const terminal = new Terminal({
       cols: 80, rows: 24,
-      fontSize: 14, lineHeight: 1.35,
+      fontSize: 12, lineHeight: 1.35,
       fontFamily: 'Menlo, Consolas, "SFMono-Regular", "Liberation Mono", monospace',
       scrollback: 5000,
       cursorBlink: activeRef.current,
@@ -274,10 +275,12 @@ export function ReplyTerminal({ jobId, active, label }: { jobId: number; active:
     <div aria-live="off" className={unavailable ? "hidden" : "w-full min-w-0"}>
       <div className="relative overflow-hidden rounded-cards border border-separator bg-[#211b30] p-3">
         <div ref={host} inert={!connected} className="h-[min(26rem,55dvh)] min-h-60 w-full min-w-0" />
-        {!connected && !error && <div className="absolute inset-0 grid place-items-center bg-[#211b30] text-[#f3ecf7]"><Spinner aria-label="连接终端" /></div>}
+        {!connected && !error && <div className="absolute inset-0 grid place-items-center bg-[#211b30] text-[#f3ecf7]">
+          <Marker role="status" className="w-fit text-sm text-inherit"><MarkerIcon><Spinner aria-hidden="true" /></MarkerIcon><MarkerContent>连接终端</MarkerContent></Marker>
+        </div>}
       </div>
       {(error || active && !closed) && <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
-        {error && <p role="alert" className="min-w-0 flex-1 text-body-sm wrap-anywhere text-destructive">{error}</p>}
+        {error && <p role="alert" className="min-w-0 flex-1 text-sm wrap-anywhere text-destructive">{error}</p>}
         {error && active && <Button type="button" size="sm" variant="outline" onClick={() => setAttempt((current) => current + 1)}>重连</Button>}
         {active && !closed && <Button type="button" size="sm" variant="outline" disabled={!connected || stopping} onClick={() => void stop()}>停止执行</Button>}
       </div>}

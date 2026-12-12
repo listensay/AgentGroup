@@ -2,6 +2,7 @@ import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { FolderOpen, X } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import { SearchInput } from "@/components/search-input";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
@@ -120,7 +121,7 @@ export function ProjectForm({ project, onSave }: {
         {error && <p role="alert" className="text-body-sm text-destructive">{error}</p>}
       </Field>
       <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
+        <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
         <Button type="submit" size="sm" disabled={busy || !canSave}>{project ? "保存" : "创建项目"}</Button>
       </DialogFooter>
     </form>
@@ -136,6 +137,54 @@ function directoryName(path: string) {
 }
 
 export type GroupFields = Pick<Group, "name" | "topic" | "members">;
+
+export function AddGroupMembersForm({ group, agents, onAdd, onOpenMembers }: {
+  group: Group;
+  agents: AgentCatalog;
+  onAdd: (members: AgentId[]) => Promise<void>;
+  onOpenMembers: () => void;
+}) {
+  const formId = useId();
+  const { busy, run } = usePendingAction();
+  const [query, setQuery] = useState("");
+  const [members, setMembers] = useState<AgentId[]>([]);
+  const available = agentsByName(agents).filter(([id]) => id !== "assistant" && !group.members.includes(id));
+  const search = query.trim().toLowerCase();
+  const matches = available.filter(([, agent]) => agent.name.toLowerCase().includes(search) || agent.role.toLowerCase().includes(search));
+  const selected = available.filter(([id]) => members.includes(id)).map(([id]) => id);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (selected.length) void run(() => onAdd(selected));
+  }
+
+  return (
+    <form className="grid min-w-0 gap-4" onSubmit={submit}>
+      {available.length > 0 && <SearchInput label="搜索 Bot" value={query} onChange={setQuery} />}
+      <FieldGroup className="max-h-[min(20rem,calc(100dvh-18rem))] gap-1 overflow-y-auto p-0.5" role="group" aria-label="Bot">
+        {matches.map(([id, agent]) => (
+          <FieldLabel key={id} htmlFor={`${formId}-${id}`} className="flex w-full cursor-pointer items-center gap-3 rounded-nav border border-transparent px-3 py-2 transition-colors hover:bg-interaction-hover/20">
+            <MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} />
+            <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} disabled={busy} className="ml-auto"
+              onCheckedChange={(checked) => setMembers((previous) =>
+                checked === true ? [...previous, id] : previous.filter((member) => member !== id),
+              )} />
+          </FieldLabel>
+        ))}
+        {!matches.length && (
+          <Empty className="gap-3" role="status">
+            <EmptyDescription>{available.length ? "未找到 Bot" : "暂无可添加的 Bot"}</EmptyDescription>
+            {!available.length && <Button type="button" variant="outline" size="sm" onClick={onOpenMembers}>Bot管理</Button>}
+          </Empty>
+        )}
+      </FieldGroup>
+      <DialogFooter>
+        <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
+        <Button type="submit" size="sm" disabled={busy || !selected.length}>添加</Button>
+      </DialogFooter>
+    </form>
+  );
+}
 
 export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
   group?: Group;
@@ -173,13 +222,13 @@ export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
         <FieldLabel htmlFor={`${formId}-topic`}>群组需求</FieldLabel>
         <Textarea className="px-3 py-2 text-body-sm" id={`${formId}-topic`} rows={3} value={topic} onChange={(event) => setTopic(event.target.value)} placeholder="需求描述" maxLength={1000} required={!group} />
       </Field>
-      {group && <FieldSet>
-        <FieldLegend variant="label">AI 成员</FieldLegend>
-        <FieldGroup className="gap-1 p-0.5">
+      <FieldSet className="min-w-0">
+        <FieldLegend variant="label">Bot</FieldLegend>
+        <FieldGroup className="max-h-[min(20rem,calc(100dvh-24rem))] gap-1 overflow-y-auto p-0.5">
           {available.map(([id, agent]) => (
-            <FieldLabel key={id} htmlFor={`${formId}-${id}`} className="flex w-full cursor-pointer items-center gap-3 rounded-nav border border-separator px-3 py-2 hover:bg-secondary">
-              <MemberIdentity name={agent.name} role={agent.role} />
-              <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} className="ml-auto"
+            <FieldLabel key={id} htmlFor={`${formId}-${id}`} className="flex w-full cursor-pointer items-center gap-3 rounded-nav border border-transparent px-3 py-2 transition-colors hover:bg-interaction-hover/20">
+              <MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} />
+              <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} disabled={busy} className="ml-auto"
                 onCheckedChange={(checked) => setMembers((previous) =>
                   checked === true ? [...previous, id] : previous.filter((member) => member !== id),
                 )} />
@@ -187,14 +236,14 @@ export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
           ))}
           {!available.length && (
             <Empty className="flex-row justify-between p-0 md:p-0">
-              <EmptyDescription>暂无 AI 成员</EmptyDescription>
-              <Button type="button" variant="outline" size="sm" onClick={onOpenMembers}>管理成员</Button>
+              <EmptyDescription>暂无 Bot</EmptyDescription>
+              <Button type="button" variant="outline" size="sm" onClick={onOpenMembers}>Bot管理</Button>
             </Empty>
           )}
         </FieldGroup>
-      </FieldSet>}
+      </FieldSet>
       <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
+        <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
         <Button type="submit" size="sm" disabled={busy || !canSave}>{group ? "保存" : "创建群组"}</Button>
       </DialogFooter>
     </form>

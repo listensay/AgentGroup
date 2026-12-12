@@ -25,7 +25,7 @@ function AlertDialogAction({ variant = "default", size, ...props }: ComponentPro
   return <Button asChild variant={variant} size={size}><AlertDialogPrimitive.Action {...props} /></Button>;
 }
 
-function AlertDialogCancel({ variant = "outline", size, ...props }: ComponentProps<typeof AlertDialogPrimitive.Cancel> &
+function AlertDialogCancel({ variant = "cancel", size, ...props }: ComponentProps<typeof AlertDialogPrimitive.Cancel> &
   Pick<ComponentProps<typeof Button>, "variant" | "size">) {
   return <Button asChild variant={variant} size={size}><AlertDialogPrimitive.Cancel {...props} /></Button>;
 }

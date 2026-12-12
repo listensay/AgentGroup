@@ -9,6 +9,7 @@ mod reply_control;
 mod roles;
 mod terminal;
 mod workbench;
+mod updates;
 
 use tauri::Manager;
 
@@ -35,6 +36,18 @@ pub fn run() {
         }
         _ => (),
     }
+    let context = tauri::generate_context!();
+    #[cfg(dev)]
+    let context = {
+        let mut context = context;
+        context.config_mut().identifier.push_str(".dev");
+        context.config_mut().product_name = Some("AgentGroup Dev".into());
+        context.package_info_mut().name = "AgentGroup Dev".into();
+        for window in &mut context.config_mut().app.windows {
+            window.title.push_str(" Dev");
+        }
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
@@ -55,11 +68,16 @@ pub fn run() {
             app.manage(db);
             app.manage(replies::ReplyQueue::new());
             app.manage(terminal::Terminals::default());
+            app.manage(updates::Updates::default());
             tauri::async_runtime::spawn(replies::run(app.handle().clone()));
             tauri::async_runtime::spawn(group_naming::run(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_app_update,
+            updates::get_app_releases,
+            updates::download_app_update,
+            updates::reveal_app_update,
             environment::detect_cli_environment,
             environment::get_cli_models,
             workbench::get_member_workbench,
@@ -75,6 +93,6 @@ pub fn run() {
             database::save_draft,
             legacy::import_workspace
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

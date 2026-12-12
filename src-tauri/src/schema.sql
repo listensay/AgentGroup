@@ -9,7 +9,8 @@ CREATE TABLE agents (
     name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0),
     role TEXT NOT NULL CHECK (length(trim(role)) > 0),
     cli TEXT NOT NULL CHECK (cli IN ('codex', 'claude', 'agy')),
-    model TEXT
+    model TEXT,
+    avatar INTEGER CHECK (avatar BETWEEN 1 AND 100)
 );
 CREATE TABLE chat_groups (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
@@ -35,6 +36,7 @@ CREATE TABLE messages (
     author_role TEXT,
     author_cli TEXT,
     author_model TEXT,
+    author_avatar INTEGER CHECK (author_avatar BETWEEN 1 AND 100),
     text TEXT NOT NULL CHECK (length(trim(text)) > 0),
     at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
 );
@@ -71,4 +73,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;

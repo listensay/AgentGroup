@@ -19,6 +19,7 @@ export type Change =
   | { type: "deleteProject" | "deleteGroup" | "deleteAgent" | "selectGroup" | "pinGroup"; id: string }
   | { type: "collapseProject"; id: string; collapsed: boolean }
   | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[] }
+  | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
   | { type: "sendMessage"; groupId: string; text: string }
   | { type: "retryJob" | "dismissJob"; id: number }

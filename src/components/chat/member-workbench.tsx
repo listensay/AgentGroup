@@ -60,7 +60,7 @@ export function MemberWorkbench({ memberId, cli, onSaved }: { memberId: string; 
       </> : !error && <p role="status" className="text-body-sm text-muted-foreground">读取中</p>}
       {error && <p role="alert" className="text-body-sm wrap-anywhere text-destructive">{error}</p>}
       <DialogFooter>
-        <DialogClose asChild><Button type="button" variant="outline" size="sm">取消</Button></DialogClose>
+        <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
         {!settings && error ? <Button type="button" size="sm" onClick={() => setAttempt((n) => n + 1)}>重试</Button>
           : <Button type="submit" size="sm" disabled={busy || !settings || config === settings.mcp}>保存</Button>}
       </DialogFooter>

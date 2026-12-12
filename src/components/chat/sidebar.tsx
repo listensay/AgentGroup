@@ -1,4 +1,5 @@
 import { useRef, useState, type RefObject } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { Bot, ChevronRight, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -9,7 +10,6 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import type { Group, Project } from "@/lib/chat";
-import { GroupMark } from "./identity";
 
 export type Page = "chat" | "members" | "settings";
 type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
@@ -19,6 +19,7 @@ interface SidebarProps {
   groups: Group[];
   selected?: string;
   page: Page;
+  updateAvailable?: boolean;
   onSelect: (id: string) => void;
   onSearch: (trigger: HTMLButtonElement) => void;
   onCreateProject: (trigger: HTMLButtonElement) => void;
@@ -79,9 +80,8 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
     }}>
       <ContextMenuTrigger asChild>
         <SidebarMenuItem>
-          <Button type="button" ref={row} variant="ghost" className="h-auto min-h-10 w-full min-w-0 justify-start gap-2 rounded-nav px-2 py-1 pr-10 text-body-sm font-medium aria-current:bg-accent" aria-current={current || undefined}
+          <Button type="button" ref={row} variant="ghost" className="h-auto min-h-10 w-full min-w-0 justify-start gap-2 rounded-nav px-2 py-1 pr-10 text-body-sm font-medium hover:bg-sidebar-accent aria-current:bg-sidebar-accent aria-current:text-sidebar-accent-foreground aria-current:hover:bg-sidebar-accent" aria-current={current || undefined}
             onClick={() => onSelect(group.id)}>
-            <GroupMark />
             {group.pinnedAt != null && <Pin className="size-3.5 text-muted-foreground" role="img" aria-label="已置顶" />}
             <span className="truncate">{group.name}</span>
           </Button>
@@ -163,10 +163,13 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
   );
 }
 
-export function Sidebar({ projects, groups, selected, page, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+export function Sidebar({ projects, groups, selected, page, updateAvailable, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+  const nativeMacWindow = isTauri() && navigator.userAgent.includes("Macintosh");
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="sidebar-navigation flex h-full min-h-0 select-none flex-col">
       <SidebarHeader className="gap-0 p-0">
+        {nativeMacWindow && <div data-tauri-drag-region data-window-controls aria-hidden="true"
+          className="h-11 shrink-0 select-none in-data-[navigation=sheet]:hidden" />}
         <div className="flex min-h-[72px] items-center justify-between gap-2 px-4 in-data-[navigation=sheet]:pr-14">
           <div className="flex min-w-0 items-center gap-2">
             <span className="grid size-7 place-items-center rounded-sm bg-deep-iris text-white [&>svg]:size-[18px]"><MessagesSquare aria-hidden="true" /></span>
@@ -202,12 +205,12 @@ export function Sidebar({ projects, groups, selected, page, onSelect, onSearch, 
         <nav aria-label="应用导航">
           <SidebarMenu>
             <SidebarMenuItem>
-              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav aria-[current=page]:bg-accent" aria-current={page === "members" ? "page" : undefined}
-                onClick={() => onNavigate("members")}><Bot aria-hidden="true" />AI 成员</Button>
+              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:hover:bg-sidebar-accent" aria-current={page === "members" ? "page" : undefined}
+                onClick={() => onNavigate("members")}><Bot aria-hidden="true" />Bot管理</Button>
             </SidebarMenuItem>
             <SidebarMenuItem>
-              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav aria-[current=page]:bg-accent" aria-current={page === "settings" ? "page" : undefined}
-                onClick={() => onNavigate("settings")}><Settings aria-hidden="true" />设置</Button>
+              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:hover:bg-sidebar-accent" aria-current={page === "settings" ? "page" : undefined}
+                onClick={() => onNavigate("settings")}><Settings aria-hidden="true" />设置{updateAvailable && <span className="ml-auto size-2 shrink-0 rounded-full bg-cobalt" role="img" aria-label="有新版本" />}</Button>
             </SidebarMenuItem>
           </SidebarMenu>
         </nav>

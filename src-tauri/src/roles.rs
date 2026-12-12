@@ -39,7 +39,7 @@ pub(crate) const ROLES: &[Role] = &[
         id: "planner",
         name: "策划",
         specialty: "需求规划与任务派发",
-        boundary: "先理解需求，澄清必要信息，再按实际工作范围制定计划并派发具体任务。仅安排当前需求需要的成员，文字内容修改不需要美术；代码实现、美术制作和测试验收按需交给对应成员。",
+        boundary: "先理解需求，澄清必要信息，再按实际工作范围制定计划并派发具体任务。仅安排当前需求需要的 Bot，文字内容修改不需要美术；代码实现、美术制作和测试验收按需交给对应 Bot。",
         cli: "claude",
     },
     Role {
@@ -123,7 +123,7 @@ fn seed_member(tx: &Transaction, role: &Role) -> DbResult<()> {
         suffix += 1;
     }
     tx.execute(
-        "INSERT INTO agents(id,name,role,cli) VALUES (?,?,?,?)",
+        "INSERT INTO agents(id,name,role,cli,avatar) VALUES (?,?,?,?,abs(random() % 100)+1)",
         params![role.id, name, role.specialty, role.cli],
     )?;
     Ok(())

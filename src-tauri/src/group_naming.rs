@@ -43,7 +43,7 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<NamingJob>> {
         [],
     )?;
     let job = tx.query_row(
-        "SELECT j.id,j.group_id,j.requirement,a.name,a.role,a.cli,a.model
+        "SELECT j.id,j.group_id,j.requirement,a.name,a.role,a.cli,a.model,a.avatar
          FROM group_naming_jobs j JOIN agents a ON a.id='assistant'
          WHERE j.status='queued' ORDER BY j.id LIMIT 1",
         [],
@@ -54,6 +54,7 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<NamingJob>> {
                 requirement: row.get(2)?,
                 agent: Agent {
                     name: row.get(3)?,
+                    avatar: row.get(7)?,
                     role: row.get(4)?,
                     cli: row.get(5)?,
                     model: row.get(6)?,

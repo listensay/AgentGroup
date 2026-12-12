@@ -129,13 +129,13 @@ export function Composer({ group, agents, draft, composerRef, onDraft, onSend, o
               className="h-auto min-w-0 flex-1 overflow-visible rounded-none bg-transparent">
               <div className="relative min-w-0">
                 <div ref={highlightRef} aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 overflow-hidden px-1 py-1.5 text-body leading-normal whitespace-pre-wrap wrap-anywhere text-foreground forced-colors:hidden">
+                  className="pointer-events-none absolute inset-0 overflow-hidden px-1 py-1.5 text-sm leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground forced-colors:hidden">
                   <MentionText text={draft} members={group.members} agents={agents} editing />
                   <span>{"\u200b"}</span>
                 </div>
                 <CommandInput asChild value={mention?.query ?? ""} onValueChange={onDraft}>
                   <InputGroupTextarea ref={composerRef} rows={1} value={draft} readOnly={busy} spellCheck autoCorrect="on" placeholder="发送消息"
-                    className="relative min-h-9 max-h-[min(150px,25dvh)] w-full field-sizing-content px-1 py-1.5 text-body leading-normal text-transparent caret-foreground selection:bg-primary/20 forced-colors:text-foreground"
+                    className="relative min-h-9 max-h-[min(150px,25dvh)] w-full field-sizing-content px-1 py-1.5 text-sm leading-relaxed text-transparent caret-foreground forced-colors:text-foreground"
                     aria-expanded={open} {...(!open && { "aria-controls": undefined })}
                     {...(!activeId && { "aria-activedescendant": undefined })}
                     onChange={(event) => trackCaret(event.currentTarget)} onFocus={(event) => trackCaret(event.currentTarget)}
@@ -151,18 +151,19 @@ export function Composer({ group, agents, draft, composerRef, onDraft, onSend, o
                 onOpenAutoFocus={(event) => event.preventDefault()} onCloseAutoFocus={(event) => event.preventDefault()}
                 onInteractOutside={(event) => { if (event.target === composerRef.current) event.preventDefault(); }}
                 onMouseDown={(event) => event.preventDefault()}>
-                <CommandList label="群组成员" className="max-h-[min(295px,48dvh,calc(var(--radix-popover-content-available-height)-10px))] overscroll-contain">
-                  <CommandEmpty>{group.members.length ? "未找到成员" : "暂无 AI 成员"}</CommandEmpty>
+                <CommandList label="群组 Bot" className="max-h-[min(295px,48dvh,calc(var(--radix-popover-content-available-height)-10px))] overscroll-contain">
+                  <CommandEmpty>{group.members.length ? "未找到 Bot" : "暂无 Bot"}</CommandEmpty>
                   {matches.map((id) => (
                     <CommandItem key={id} value={id} onSelect={choose} className="cursor-pointer gap-2.5 p-2">
-                      <MemberIdentity name={agents[id].name} role={agents[id].role} />
+                      <MemberIdentity name={agents[id].name} role={agents[id].role} avatar={agents[id].avatar} />
                     </CommandItem>
                   ))}
                 </CommandList>
               </PopoverContent>
             </Command>
-            <InputGroupButton type="submit" size="sm" variant="default" className="h-9 min-w-[76px] rounded-nav" disabled={busy || !draft.trim()}>
-              发送 <ArrowUp aria-hidden="true" />
+            <InputGroupButton type="submit" size="icon-sm" variant="default" aria-label="发送"
+              className="size-9 rounded-full bg-black text-white transition-none hover:bg-black hover:text-white" disabled={busy || !draft.trim()}>
+              <ArrowUp aria-hidden="true" />
             </InputGroupButton>
           </InputGroup>
         </PopoverAnchor>

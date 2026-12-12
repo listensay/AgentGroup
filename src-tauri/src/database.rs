@@ -30,7 +30,7 @@ impl Database {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let tx = conn.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 6 {
+        if version > 7 {
             return Err("数据库版本高于应用版本".into());
         }
         if version == 0 {
@@ -58,6 +58,12 @@ impl Database {
         if version > 0 && version < 5 {
             tx.execute_batch("ALTER TABLE chat_groups DROP COLUMN paused; PRAGMA user_version = 5;")?;
         }
+        if version > 0 && version < 7 {
+            tx.execute_batch(
+                "ALTER TABLE agents ADD COLUMN avatar INTEGER CHECK (avatar BETWEEN 1 AND 100);
+                 ALTER TABLE messages ADD COLUMN author_avatar INTEGER CHECK (author_avatar BETWEEN 1 AND 100);",
+            )?;
+        }
         if version < 2 {
             roles::seed_members(&tx)?;
         }
@@ -72,6 +78,14 @@ impl Database {
                  ); PRAGMA user_version = 6;",
             )?;
             roles::seed_assistant(&tx)?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "UPDATE agents SET avatar=abs(random() % 100)+1 WHERE avatar IS NULL;
+                 UPDATE messages SET author_avatar=(SELECT avatar FROM agents WHERE id=messages.author_id)
+                 WHERE author_id IS NOT NULL AND author_avatar IS NULL;
+                 PRAGMA user_version = 7;",
+            )?;
         }
         recover_interrupted_jobs(&tx)?;
         group_naming::recover(&tx)?;
@@ -153,6 +167,8 @@ struct Project {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Agent {
     pub name: String,
+    #[serde(default)]
+    pub avatar: Option<u16>,
     pub role: String,
     pub cli: String,
     pub model: Option<String>,
@@ -193,6 +209,7 @@ struct Message {
     author_role: Option<String>,
     author_cli: Option<String>,
     author_model: Option<String>,
+    author_avatar: Option<u16>,
     text: String,
     at: i64,
     terminal_id: Option<i64>,
@@ -245,7 +262,7 @@ fn snapshot(tx: &Transaction, data_dir: &Path) -> DbResult<Workspace> {
     )?;
     let agents = collect_rows(
         tx,
-        "SELECT id,name,role,cli,model FROM agents ORDER BY rowid",
+        "SELECT id,name,role,cli,model,avatar FROM agents ORDER BY rowid",
         [],
         |r| {
             let id: String = r.get(0)?;
@@ -260,6 +277,7 @@ fn snapshot(tx: &Transaction, data_dir: &Path) -> DbResult<Workspace> {
                 id,
                 Agent {
                     name: r.get(1)?,
+                    avatar: r.get(5)?,
                     role: r.get(2)?,
                     cli,
                     model,
@@ -323,7 +341,7 @@ fn snapshot(tx: &Transaction, data_dir: &Path) -> DbResult<Workspace> {
     }
     let messages = collect_rows(
         tx,
-        "SELECT m.id,m.reply_to,m.author_id,m.author_name,m.author_role,m.author_cli,m.author_model,m.text,m.at,t.id
+        "SELECT m.id,m.reply_to,m.author_id,m.author_name,m.author_role,m.author_cli,m.author_model,m.text,m.at,t.id,m.author_avatar
          FROM messages m LEFT JOIN reply_terminals t ON t.message_id=m.id
          WHERE m.group_id=? ORDER BY m.rowid",
         [&selected],
@@ -339,6 +357,7 @@ fn snapshot(tx: &Transaction, data_dir: &Path) -> DbResult<Workspace> {
                 text: r.get(7)?,
                 at: r.get(8)?,
                 terminal_id: r.get(9)?,
+                author_avatar: r.get(10)?,
             })
         },
     )?;
@@ -498,6 +517,9 @@ fn rewrite_draft_mentions(tx: &Transaction, id: &str, new_name: &str) -> DbResul
 }
 
 fn save_agent(tx: &Transaction, id: Option<String>, agent: Agent) -> DbResult<()> {
+    if agent.avatar.is_some_and(|avatar| !(1..=100).contains(&avatar)) {
+        return Err("头像无效".into());
+    }
     let name = agent.name.trim();
     let role = agent.role.trim();
     if let Some(id) = id {
@@ -507,13 +529,13 @@ fn save_agent(tx: &Transaction, id: Option<String>, agent: Agent) -> DbResult<()
             rewrite_draft_mentions(tx, &id, name)?;
         }
         changed(tx.execute(
-            "UPDATE agents SET name=?,role=?,cli=?,model=? WHERE id=?",
-            params![name, role, agent.cli, agent.model, id],
+            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1) WHERE id=?",
+            params![name, role, agent.cli, agent.model, agent.avatar, id],
         )?)?;
     } else {
         tx.execute(
-            "INSERT INTO agents(name,role,cli,model) VALUES (?,?,?,?)",
-            params![name, role, agent.cli, agent.model],
+            "INSERT INTO agents(name,role,cli,model,avatar) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1))",
+            params![name, role, agent.cli, agent.model, agent.avatar],
         )?;
     }
     Ok(())
@@ -545,6 +567,10 @@ pub(crate) enum Change {
         name: String,
         topic: String,
         members: Option<Vec<String>>,
+    },
+    AddGroupMembers {
+        id: String,
+        members: Vec<String>,
     },
     DeleteGroup {
         id: String,
@@ -639,6 +665,20 @@ fn apply_change(tx: &Transaction, change: Change) -> DbResult<()> {
                 group_naming::enqueue(tx, &id, topic)?;
             }
         }
+        Change::AddGroupMembers { id, members } => {
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_groups WHERE id=?)", [&id], |row| row.get(0))?;
+            if !exists { return Err("群组已不存在".into()); }
+            let mut position: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position),-1)+1 FROM group_members WHERE group_id=?", [&id], |row| row.get(0),
+            )?;
+            for member in members.iter().filter(|member| member.as_str() != "assistant") {
+                position += i64::try_from(tx.execute(
+                    "INSERT INTO group_members(group_id,agent_id,position) VALUES (?,?,?)
+                     ON CONFLICT(group_id,agent_id) DO NOTHING",
+                    params![id, member, position],
+                )?)?;
+            }
+        }
         Change::DeleteGroup { id } => changed(tx.execute("DELETE FROM chat_groups WHERE id=?", [id])?)?,
         Change::PinGroup { id } => changed(tx.execute(
             "UPDATE chat_groups SET pinned_at=CASE WHEN pinned_at IS NULL THEN CAST(unixepoch('subsec')*1000 AS INTEGER) END WHERE id=?", [id],
@@ -695,6 +735,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
             connection.execute_batch(include_str!("schema.sql")).unwrap();
+            connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
             connection.execute_batch(
                 "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
                  DROP TABLE group_naming_jobs;
@@ -719,7 +760,7 @@ mod tests {
 
             let database = Database::open(directory.path()).unwrap();
             database.transaction(|tx| {
-                assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 6);
+                assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
                 let workspace = snapshot(tx, database.data_dir())?;
                 assert_eq!(workspace.messages[0].text, "existing message");
                 assert!(workspace.messages[0].terminal_id.is_none());
@@ -738,6 +779,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
              DROP TABLE group_naming_jobs;
@@ -765,7 +807,7 @@ mod tests {
 
         let database = Database::open(directory.path()).unwrap();
         database.transaction(|tx| {
-            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 6);
+            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
             let workspace = snapshot(tx, database.data_dir())?;
             assert_eq!(workspace.agents["programmer"].name, "程序");
             assert_eq!(workspace.agents["tester"].name, "测试");
@@ -801,6 +843,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
              DROP TABLE group_naming_jobs;
@@ -819,7 +862,7 @@ mod tests {
 
         let database = Database::open(directory.path()).unwrap();
         database.transaction(|tx| {
-            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 6);
+            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
             assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_groups') WHERE name='paused')", [], |row| row.get::<_, bool>(0))?);
             let workspace = snapshot(tx, database.data_dir())?;
             assert_eq!(workspace.groups[0].draft, "草稿");
@@ -886,6 +929,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "DROP TABLE group_naming_jobs;
              INSERT INTO agents(id,name,role,cli) VALUES ('custom','群助手AI','内容编辑','codex');
@@ -903,6 +947,84 @@ mod tests {
             assert!(!workspace.agents.contains_key("planner"));
             assert_eq!(workspace.groups[0].name, "已有群名");
             assert_eq!(tx.query_row("SELECT count(*) FROM group_naming_jobs", [], |row| row.get::<_, i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn default_and_selected_avatars_survive_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let defaults = database.transaction(|tx| {
+            let workspace = snapshot(tx, database.data_dir())?;
+            assert_eq!(workspace.agents.len(), ROLES.len());
+            assert!(workspace.agents.values().all(|agent| agent.avatar.is_some_and(|avatar| (1..=100).contains(&avatar))));
+            let avatars: HashMap<_, _> = workspace.agents.into_iter().map(|(id, agent)| (id, agent.avatar)).collect();
+            let profile = |avatar| Agent {
+                name: "新 Bot".into(), role: "代码实现".into(), cli: "codex".into(),
+                model: None, default_model: None, avatar,
+            };
+            save_agent(tx, None, profile(Some(100)))?;
+            let id: String = tx.query_row("SELECT id FROM agents WHERE name='新 Bot'", [], |row| row.get(0))?;
+            save_agent(tx, Some(id.clone()), profile(Some(1)))?;
+            save_agent(tx, Some(id.clone()), profile(None))?;
+            assert_eq!(snapshot(tx, database.data_dir())?.agents[&id].avatar, Some(1));
+            assert!(save_agent(tx, Some(id.clone()), profile(Some(0))).is_err());
+            assert!(save_agent(tx, Some(id.clone()), profile(Some(101))).is_err());
+            assert_eq!(snapshot(tx, database.data_dir())?.agents[&id].avatar, Some(1));
+            Ok((avatars, id))
+        }).unwrap();
+        drop(database);
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            let workspace = snapshot(tx, database.data_dir())?;
+            for (id, avatar) in defaults.0 {
+                assert_eq!(workspace.agents[&id].avatar, avatar);
+            }
+            assert_eq!(workspace.agents[&defaults.1].avatar, Some(1));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn v6_avatar_migration_preserves_workspace_and_deleted_author_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
+        connection.execute_batch(include_str!("schema.sql")).unwrap();
+        connection.execute_batch(
+            "ALTER TABLE agents DROP COLUMN avatar;
+             ALTER TABLE messages DROP COLUMN author_avatar;
+             INSERT INTO agents(id,name,role,cli,model) VALUES ('custom','自定义 Bot','代码实现','codex','custom-model');
+             INSERT INTO projects(id,name,path) VALUES ('project','项目','/project');
+             INSERT INTO chat_groups(id,project_id,name,draft) VALUES ('group','project','群组','已有草稿');
+             INSERT INTO group_members(group_id,agent_id,position) VALUES ('group','custom',0);
+             INSERT INTO messages(id,group_id,author_id,author_name,text) VALUES ('reply','group','custom','自定义 Bot','已有回复');
+             UPDATE preferences SET selected='group',imported=1;
+             PRAGMA user_version=6;",
+        ).unwrap();
+        drop(connection);
+        let database = Database::open(directory.path()).unwrap();
+        let avatar = database.transaction(|tx| {
+            let workspace = snapshot(tx, database.data_dir())?;
+            assert_eq!(workspace.agents.len(), 1);
+            let agent = &workspace.agents["custom"];
+            assert_eq!(agent.name, "自定义 Bot");
+            assert_eq!(agent.model.as_deref(), Some("custom-model"));
+            assert_eq!(workspace.groups[0].draft, "已有草稿");
+            assert_eq!(workspace.groups[0].members, ["custom"]);
+            assert!(agent.avatar.is_some_and(|avatar| (1..=100).contains(&avatar)));
+            assert_eq!(workspace.messages[0].author_avatar, agent.avatar);
+            let avatar = agent.avatar;
+            tx.execute("DELETE FROM agents WHERE id='custom'", [])?;
+            let message = &snapshot(tx, database.data_dir())?.messages[0];
+            assert!(message.author_id.is_none());
+            assert_eq!(message.author_avatar, avatar);
+            Ok(avatar)
+        }).unwrap();
+        drop(database);
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            assert_eq!(snapshot(tx, database.data_dir())?.messages[0].author_avatar, avatar);
             Ok(())
         }).unwrap();
     }
@@ -949,6 +1071,93 @@ mod tests {
             assert_eq!(tx.query_row("SELECT count(*) FROM group_naming_jobs", [], |row| row.get::<_, i64>(0))?, 0);
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn adding_members_preserves_group_state_and_tasks_and_enables_mentions() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO projects(id,name,path) VALUES ('project','项目','/project');
+                 INSERT INTO chat_groups(id,project_id,name,topic,draft,pinned_at) VALUES
+                     ('group','project','已有群名','修改首页文字','请 @策划 继续',123);
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES
+                     ('group','artist',2),('group','planner',5);
+                 INSERT INTO messages(id,group_id,text) VALUES ('request','group','已有请求');
+                 INSERT INTO reply_jobs(id,group_id,agent_id,message_id,task,status,session_id) VALUES
+                     (7,'group','planner','request','已有任务','running','session-123');
+                 INSERT INTO group_naming_jobs(id,group_id,requirement,status) VALUES
+                     (8,'group','修改首页文字','running');
+                 UPDATE preferences SET selected='group';",
+            )?;
+            let mut expected = serde_json::to_value(snapshot(tx, database.data_dir())?)?;
+            expected["groups"][0]["members"] = serde_json::json!(["artist", "planner", "programmer", "tester"]);
+            for _ in 0..2 {
+                apply_change(tx, Change::AddGroupMembers {
+                    id: "group".into(),
+                    members: vec!["planner".into(), "programmer".into(), "programmer".into(), "assistant".into(), "tester".into()],
+                })?;
+                assert_eq!(serde_json::to_value(snapshot(tx, database.data_dir())?)?, expected);
+                assert_eq!(collect_rows(tx, "SELECT position FROM group_members WHERE group_id='group' ORDER BY position", [], |row| row.get::<_, i64>(0))?, [2, 5, 6, 7]);
+                assert_eq!(tx.query_row("SELECT status FROM group_naming_jobs WHERE id=8", [], |row| row.get::<_, String>(0))?, "running");
+            }
+            send_message(tx, "group", "@程序 修改首页")?;
+            let workspace = snapshot(tx, database.data_dir())?;
+            assert_eq!(workspace.groups[0].jobs.len(), 2);
+            assert_eq!(workspace.groups[0].jobs[0].id, 7);
+            assert_eq!(workspace.groups[0].jobs[0].status, "running");
+            assert_eq!(workspace.groups[0].jobs[1].agent_id, "programmer");
+            assert_eq!(workspace.groups[0].jobs[1].status, "queued");
+            assert_eq!(workspace.groups[0].jobs[1].message_id, workspace.messages[1].id);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn adding_a_missing_member_rolls_back_and_can_be_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO projects(id,name,path) VALUES ('project','项目','/project');
+                 INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','群组');
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES ('group','planner',0);",
+            )?;
+            Ok(())
+        }).unwrap();
+        assert!(database.transaction(|tx| apply_change(tx, Change::AddGroupMembers {
+            id: "group".into(), members: vec!["programmer".into(), "deleted-member".into()],
+        })).is_err());
+        database.transaction(|tx| {
+            assert_eq!(group_members(tx, "group")?.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["planner"]);
+            apply_change(tx, Change::AddGroupMembers { id: "group".into(), members: vec!["programmer".into()] })?;
+            assert_eq!(group_members(tx, "group")?.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["planner", "programmer"]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn adding_members_supports_empty_groups_and_rejects_deleted_groups() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO projects(id,name,path) VALUES ('project','项目','/project');
+                 INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','群组');",
+            )?;
+            let change: Change = serde_json::from_value(serde_json::json!({
+                "type": "addGroupMembers", "id": "group", "members": ["assistant", "tester"],
+            }))?;
+            apply_change(tx, change)?;
+            assert_eq!(group_members(tx, "group")?, [("tester".into(), "测试".into())]);
+            tx.execute("DELETE FROM chat_groups WHERE id='group'", [])?;
+            Ok(())
+        }).unwrap();
+        let error = database.transaction(|tx| apply_change(tx, Change::AddGroupMembers {
+            id: "group".into(), members: vec![],
+        })).unwrap_err();
+        assert_eq!(error, "群组已不存在");
     }
 
     #[test]

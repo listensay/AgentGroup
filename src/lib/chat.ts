@@ -5,6 +5,7 @@ export const SELF_NAME = "我";
 
 export interface AgentProfile {
   name: string;
+  avatar?: number | null;
   role: string;
   cli: CliId;
   model?: string | null;
@@ -73,6 +74,7 @@ export interface Message {
   authorRole: string | null;
   authorCli: CliId | null;
   authorModel: string | null;
+  authorAvatar?: number | null;
   text: string;
   at: number;
   terminalId: number | null;

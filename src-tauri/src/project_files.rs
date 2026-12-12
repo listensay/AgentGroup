@@ -83,7 +83,7 @@ impl ProjectFiles {
         let relative = path
             .strip_prefix(&self.skills)
             .or_else(|_| path.strip_prefix(&self.project))
-            .map_err(|_| "路径超出项目和成员 Skill 目录")?;
+            .map_err(|_| "路径超出项目和 Bot Skill 目录")?;
         if protected(relative) {
             return Err("路径不属于项目源文件".into());
         }
@@ -117,7 +117,7 @@ impl ProjectFiles {
                     .collect::<io::Result<Vec<_>>>()?;
                 Ok(lines.join("\n"))
             }
-            _ => Err("当前角色没有此工具".into()),
+            _ => Err("当前 Bot 没有此工具".into()),
         }
     }
 
@@ -137,7 +137,7 @@ impl ProjectFiles {
             Access::Planner => false,
         };
         if relative.as_os_str().is_empty() || protected(relative) || !allowed {
-            return Err("文件不在当前角色的编辑范围内".into());
+            return Err("文件不在当前 Bot 的编辑范围内".into());
         }
         let mut target = self.project.clone();
         for component in relative.components() {
@@ -285,7 +285,7 @@ fn test_file(path: &Path) -> bool {
 }
 
 pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> DbResult<()> {
-    let role = args.next().ok_or("缺少角色")?;
+    let role = args.next().ok_or("缺少 Bot 标识")?;
     let project = PathBuf::from(args.next().ok_or("缺少项目目录")?).canonicalize()?;
     let skills = PathBuf::from(args.next().ok_or("缺少 Skill 目录")?).canonicalize()?;
     let files = ProjectFiles {
@@ -299,7 +299,7 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> DbResult<()> {
                 home: PathBuf::from(args.next().ok_or("缺少工作台目录")?).canonicalize()?,
                 session: PathBuf::from(args.next().ok_or("缺少会话目录")?).canonicalize()?,
             },
-            _ => return Err("角色无效".into()),
+            _ => return Err("Bot 标识无效".into()),
         },
     };
     let mut out = io::stdout().lock();

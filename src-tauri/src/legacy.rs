@@ -75,6 +75,7 @@ fn untouched_profile(id: &str, agent: &Agent) -> bool {
     };
     preset == (agent.name.as_str(), agent.role.as_str(), agent.cli.as_str())
         && agent.model.as_deref().unwrap_or("").is_empty()
+        && agent.avatar.is_none()
 }
 
 #[tauri::command]
@@ -95,6 +96,9 @@ pub(crate) async fn import_workspace(
             if member.deleted {
                 continue;
             }
+            if profile.avatar.is_some_and(|avatar| !(1..=100).contains(&avatar)) {
+                return Err("头像无效".into());
+            }
             if untouched_profile(&id, &profile) {
                 if preset.is_some() {
                     let name = tx.query_row("SELECT name FROM agents WHERE id=?", [&id], |r| r.get(0))?;
@@ -110,13 +114,13 @@ pub(crate) async fn import_workspace(
                 suffix += 1;
             }
             let new_id: String = if let Some(role) = preset {
-                tx.execute("UPDATE agents SET name=?,role=?,cli=?,model=? WHERE id=?",
-                    params![name, profile.role, profile.cli, profile.model, role.id])?;
+                tx.execute("UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1) WHERE id=?",
+                    params![name, profile.role, profile.cli, profile.model, profile.avatar, role.id])?;
                 role.id.to_owned()
             } else {
                 tx.query_row(
-                    "INSERT INTO agents(name,role,cli,model) VALUES (?,?,?,?) RETURNING id",
-                    params![name, profile.role, profile.cli, profile.model], |r| r.get(0),
+                    "INSERT INTO agents(name,role,cli,model,avatar) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1)) RETURNING id",
+                    params![name, profile.role, profile.cli, profile.model, profile.avatar], |r| r.get(0),
                 )?
             };
             agents.insert(id, ImportedMember { id: new_id, name, previous_name: profile.name });

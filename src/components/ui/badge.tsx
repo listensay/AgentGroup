@@ -10,13 +10,13 @@ const badgeVariants = cva(
     variants: {
       variant: {
         default:
-          "border-border bg-secondary text-secondary-foreground [a&]:hover:bg-accent",
+          "border-border bg-secondary text-secondary-foreground [a&]:hover:bg-interaction-hover",
         secondary:
-          "border-separator bg-secondary text-muted-foreground [a&]:hover:bg-accent",
+          "border-separator bg-secondary text-muted-foreground [a&]:hover:bg-interaction-hover",
         destructive:
           "border-destructive bg-transparent text-destructive [a&]:hover:bg-destructive/10 focus-visible:outline-destructive",
         outline:
-          "border-border bg-transparent text-foreground [a&]:hover:bg-secondary",
+          "border-border bg-transparent text-foreground [a&]:hover:bg-interaction-hover",
         pink: "border-specimen-pink-border bg-specimen-pink text-foreground",
         orange: "border-specimen-orange-border bg-specimen-orange text-foreground",
         green: "border-specimen-green-border bg-specimen-green text-foreground",
