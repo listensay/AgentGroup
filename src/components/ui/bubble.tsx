@@ -31,7 +31,7 @@ function Bubble({ variant = "default", align = "start", className, ...props }: C
 function BubbleContent({ className, asChild = false, ...props }: ComponentProps<"div"> & { asChild?: boolean }) {
   const Comp = asChild ? Slot : "div";
   return <Comp data-slot="bubble-content"
-    className={cn("w-fit max-w-full min-w-0 overflow-hidden rounded-[22px] border border-transparent px-3 py-2.5 text-[14px] leading-relaxed wrap-break-word group-data-[align=end]/bubble:self-end", className)} {...props} />;
+    className={cn("w-fit max-w-full min-w-0 overflow-hidden rounded-[22px] border border-transparent px-3 py-2.5 text-[14px] leading-7 wrap-break-word group-data-[align=end]/bubble:self-end", className)} {...props} />;
 }
 
 export { Bubble, BubbleContent };

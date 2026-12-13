@@ -257,7 +257,7 @@ function ChatMessage({ message, model, badgeVariant, mentionName, members, agent
         <Bubble variant={own ? "default" : "secondary"} align={own ? "end" : "start"}>
           <BubbleContent className="border-0">
             {own ? <p className="whitespace-pre-wrap wrap-anywhere"><MentionText text={text} members={members} agents={agents} /></p>
-              : <MarkdownContent text={text} members={members} agents={agents} className="text-[14px] leading-relaxed [&_*]:text-[14px] [&_p]:leading-relaxed" />}
+              : <MarkdownContent text={text} members={members} agents={agents} className="text-[14px] leading-7 [&_*]:text-[14px] [&_p]:leading-7" />}
           </BubbleContent>
         </Bubble>
     </ConversationMessage>

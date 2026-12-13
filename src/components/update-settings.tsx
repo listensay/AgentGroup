@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Download, ExternalLink, FolderOpen, RotateCw } from "lucide-react";
+import { Download, ExternalLink, RotateCw } from "lucide-react";
 
 import { MarkdownContent } from "@/components/chat/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -38,11 +38,12 @@ function ReleaseEntry({ release, currentVersion }: { release: Release; currentVe
 }
 
 export function UpdateSettings({ updates }: { updates: UpdatesStore }) {
-  const { report, checking, checkError, currentVersion, downloading, downloaded, progress, downloadError } = updates;
+  const { report, checking, checkError, currentVersion, progress, updateError } = updates;
   const [linkError, setLinkError] = useState("");
   const status = checking ? "正在检查更新" : checkError ? checkError : !report ? "尚未检查更新"
     : report.available ? `新版本 ${report.latest?.tag}` : report.latest ? "已是最新版本" : "暂无发布版本";
-  const percent = progress?.total ? Math.min(100, Math.floor(progress.downloaded / progress.total * 100)) : 0;
+  const downloading = progress?.phase === "downloading";
+  const percent = downloading && progress.total ? Math.min(100, Math.floor(progress.downloaded * 100 / progress.total)) : 0;
 
   async function openReleases() {
     try {
@@ -60,23 +61,22 @@ export function UpdateSettings({ updates }: { updates: UpdatesStore }) {
             <p role="status" className={`text-body-sm ${checkError ? "text-destructive" : "text-muted-foreground"}`}>{status}</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" disabled={checking || downloading} onClick={() => void updates.check()}>
+            <Button variant="outline" size="sm" disabled={checking || !!progress} onClick={() => void updates.check()}>
               <RotateCw aria-hidden="true" className={checking ? "animate-spin" : undefined} />{checking ? "检查中" : "检查更新"}
             </Button>
-            {report?.available && report.asset && (downloaded
-              ? <Button size="sm" onClick={() => void updates.reveal()}><FolderOpen aria-hidden="true" />查看安装包</Button>
-              : <Button size="sm" disabled={checking || downloading} onClick={() => void updates.download()}><Download aria-hidden="true" />{downloading ? "下载中" : "下载更新"}</Button>)}
+            {report?.available && report.asset && (
+              <Button size="sm" aria-live="polite" disabled={checking || !!progress} onClick={() => void updates.install()}>
+                {progress ? <RotateCw aria-hidden="true" className="animate-spin" /> : <Download aria-hidden="true" />}
+                {downloading ? `下载中 ${percent}%` : progress ? "正在安装" : "更新并重启"}
+              </Button>
+            )}
             {report?.available && !report.asset && <Button size="sm" onClick={() => void openReleases()}><ExternalLink aria-hidden="true" />查看下载</Button>}
           </div>
         </div>
-        {report?.available && !report.asset && <p className="text-body-sm text-muted-foreground">暂无适用于当前系统的安装包</p>}
-        {downloading && progress && <div className="space-y-2">
-          <div className="flex justify-between gap-3 text-body-sm text-muted-foreground"><span>正在下载</span><span>{percent}%</span></div>
-          <progress aria-label="更新下载进度" className="h-2 w-full accent-cobalt" max={progress.total || 1} value={progress.downloaded} />
-        </div>}
-        {downloaded && <p role="status" className="text-body-sm text-muted-foreground">下载完成</p>}
+        {report?.available && !report.asset && <p className="text-body-sm text-muted-foreground">当前版本暂不支持自动安装</p>}
+        {downloading && <progress aria-label="更新下载进度" className="h-2 w-full accent-cobalt" max={progress.total || 1} value={progress.downloaded} />}
         {updates.checkedAt && <p className="text-caption text-muted-foreground">上次检查 {updates.checkedAt.toLocaleString("zh-CN")}</p>}
-        {(downloadError || linkError) && <Alert variant="destructive"><AlertDescription>{downloadError || linkError}</AlertDescription></Alert>}
+        {(updateError || linkError) && <Alert variant="destructive"><AlertDescription>{updateError || linkError}</AlertDescription></Alert>}
       </Card>
       {report?.available && report.latest && <ReleaseEntry release={report.latest} currentVersion={currentVersion} />}
     </div>

@@ -1,15 +1,16 @@
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 use reqwest::{Client, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State, ipc::Channel};
-use tauri_plugin_opener::OpenerExt;
-use tokio::io::AsyncWriteExt;
+use tauri::utils::{config::BundleType, platform::bundle_type};
+use tauri_plugin_updater::UpdaterExt;
 
 const REPOSITORY: &str = "listensay/AgentGroup";
 const PAGE_SIZE: usize = 20;
+const MAX_UPDATE_SIZE: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,16 +58,16 @@ pub struct ReleasePage {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadProgress {
-    downloaded: u64,
-    total: u64,
+#[serde(tag = "phase")]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: u64 },
+    Installing,
 }
 
 #[derive(Default)]
 pub struct Updates {
     report: Mutex<Option<UpdateReport>>,
-    downloaded: Mutex<Option<PathBuf>>,
-    download_lock: tokio::sync::Mutex<()>,
+    install_lock: tokio::sync::Mutex<()>,
 }
 
 fn client() -> Result<Client, String> {
@@ -102,26 +103,42 @@ fn newer(tag: &str, current: &str) -> bool {
     }
 }
 
-fn asset_rank(name: &str, os: &str, arch: &str) -> Option<u8> {
-    let name = name.to_ascii_lowercase();
-    let arm = name.contains("aarch64") || name.contains("arm64");
-    let x64 = name.contains("x86_64") || name.contains("x64") || name.contains("amd64");
-    let universal = name.contains("universal");
-    let matches_arch = match arch {
-        "aarch64" => arm || (os == "macos" && universal),
-        "x86_64" => x64 || (os == "macos" && universal),
-        _ => false,
+fn signed_asset<'a>(release: &'a Release, bundle: BundleType, arch: &str) -> Option<(&'a Asset, &'a Asset)> {
+    let extension = match bundle {
+        BundleType::App => ".app.tar.gz",
+        BundleType::Nsis => "-setup.exe",
+        BundleType::Msi => ".msi",
+        BundleType::AppImage => ".appimage",
+        BundleType::Deb => ".deb",
+        BundleType::Rpm => ".rpm",
+        _ => return None,
     };
-    if !matches_arch || (arm && x64) { return None; }
-    match os {
-        "macos" if name.ends_with(".dmg") => Some(u8::from(universal)),
-        "windows" if name.ends_with(".exe") => Some(0),
-        "windows" if name.ends_with(".msi") => Some(1),
-        "linux" if name.ends_with(".appimage") => Some(0),
-        "linux" if name.ends_with(".deb") => Some(1),
-        "linux" if name.ends_with(".rpm") => Some(2),
-        _ => None,
+    let trusted = |asset: &Asset| valid_asset(asset, &release.tag);
+    release.assets.iter().filter_map(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        if !name.ends_with(extension) || asset.size > MAX_UPDATE_SIZE || !trusted(asset) { return None; }
+        let arm = name.contains("aarch64") || name.contains("arm64");
+        let x64 = name.contains("x86_64") || name.contains("x64") || name.contains("amd64");
+        let universal = bundle == BundleType::App && name.contains("universal") && !arm && !x64;
+        if !universal && !matches!((arch, arm, x64), ("aarch64", true, false) | ("x86_64", false, true)) { return None; }
+        let signature = format!("{}.sig", asset.name);
+        release.assets.iter().find(|file| file.name == signature && file.size <= 4096 && trusted(file))
+            .map(|file| (universal, asset, file))
+    }).min_by_key(|entry| entry.0).map(|(_, asset, signature)| (asset, signature))
+}
+
+fn installed_bundle() -> Option<BundleType> {
+    if cfg!(dev) { return None; }
+    let bundle = bundle_type()?;
+    #[cfg(target_os = "macos")]
+    {
+        let executable = std::env::current_exe().ok()?;
+        let folder = executable.parent()?;
+        if !folder.ends_with("Contents/MacOS") || folder.parent()?.parent()?.extension()? != "app" { return None; }
     }
+    #[cfg(target_os = "linux")]
+    if bundle == BundleType::AppImage && std::env::var_os("APPIMAGE").is_none() { return None; }
+    Some(bundle)
 }
 
 #[tauri::command]
@@ -135,9 +152,10 @@ pub async fn check_app_update(app: AppHandle, state: State<'_, Updates>) -> Resu
     }
     let current_version = app.package_info().version.to_string();
     let available = latest.as_ref().is_some_and(|release| newer(&release.tag, &current_version));
-    let asset = latest.as_ref().and_then(|release| release.assets.iter()
-        .filter_map(|asset| asset_rank(&asset.name, std::env::consts::OS, std::env::consts::ARCH).map(|rank| (rank, asset)))
-        .min_by_key(|(rank, _)| *rank).map(|(_, asset)| asset.clone()));
+    let asset = latest.as_ref().and_then(|release| {
+        let (asset, _) = signed_asset(release, installed_bundle()?, std::env::consts::ARCH)?;
+        Some(asset.clone())
+    });
     let report = UpdateReport { current_version, latest, available, asset };
     *state.report.lock().map_err(|_| "无法读取更新状态")? = Some(report.clone());
     Ok(report)
@@ -201,41 +219,84 @@ fn changelog_releases(source: &str) -> Vec<Release> {
     releases
 }
 
-fn valid_asset(asset: &Asset) -> bool {
-    !asset.name.is_empty() && !asset.name.contains(['/', '\\', ':']) && !asset.name.starts_with('.')
-        && asset.url.starts_with(&format!("https://github.com/{REPOSITORY}/releases/download/"))
+fn valid_asset(asset: &Asset, tag: &str) -> bool {
+    asset.size > 0 && !asset.name.is_empty() && !asset.name.contains(['/', '\\', ':']) && !asset.name.starts_with('.')
+        && asset.url == format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{}", asset.name)
+}
+
+fn ensure_idle(app: &AppHandle) -> Result<(), String> {
+    let busy: bool = app.state::<crate::database::Database>().transaction(|tx| {
+        Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE status IN ('queued', 'running'))
+            OR EXISTS(SELECT 1 FROM group_naming_jobs WHERE status IN ('queued', 'running'))", [], |row| row.get(0))?)
+    })?;
+    if busy { return Err("任务执行中，请稍后更新".into()); }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn download_app_update(app: AppHandle, state: State<'_, Updates>, asset_id: u64, on_progress: Channel<DownloadProgress>) -> Result<String, String> {
-    let _guard = state.download_lock.try_lock().map_err(|_| "正在下载更新")?;
-    // Only download an asset selected from a successful GitHub check, never a caller-supplied URL or path.
-    let asset = state.report.lock().map_err(|_| "无法读取更新状态")?.as_ref()
-        .filter(|report| report.available).and_then(|report| report.asset.as_ref())
-        .filter(|asset| asset.id == asset_id && valid_asset(asset)).cloned().ok_or("请重新检查更新")?;
-    let directory = app.path().app_cache_dir().map_err(|_| "无法读取下载目录")?.join("updates");
-    let response = client()?.get(&asset.url).timeout(Duration::from_secs(3600)).send().await
-        .map_err(|_| "下载失败，请重试")?.error_for_status().map_err(|_| "下载失败，请重试")?;
-    let destination = save_download(response, &asset, &directory, &on_progress).await?;
-    *state.downloaded.lock().map_err(|_| "无法读取下载状态")? = Some(destination);
-    Ok(asset.name)
+pub async fn install_app_update(app: AppHandle, state: State<'_, Updates>, asset_id: u64, on_progress: Channel<UpdateProgress>) -> Result<(), String> {
+    let _guard = state.install_lock.try_lock().map_err(|_| "正在更新")?;
+    let report = state.report.lock().map_err(|_| "无法读取更新状态")?.clone()
+        .filter(|report| report.available && report.asset.as_ref().is_some_and(|asset| asset.id == asset_id))
+        .ok_or("请重新检查更新")?;
+    let release = report.latest.ok_or("请重新检查更新")?;
+    let bundle = installed_bundle().ok_or("当前应用不支持自动更新")?;
+    let (asset, signature) = signed_asset(&release, bundle, std::env::consts::ARCH)
+        .filter(|(asset, _)| asset.id == asset_id).ok_or("请重新检查更新")?;
+    ensure_idle(&app)?;
+    let client = client()?;
+    let signature_bytes = download(&client, signature, None).await?;
+    let signature = std::str::from_utf8(&signature_bytes).map_err(|_| "更新签名无效")?;
+    let updater = app.updater_builder();
+    #[cfg(windows)]
+    let updater = {
+        let handle = app.clone();
+        updater.on_before_exit(move || {
+            handle.state::<crate::terminal::Terminals>().stop_all();
+            handle.cleanup_before_exit();
+        })
+    };
+    let update = updater.build().map_err(|_| "无法启动更新服务")?
+        .restore_update(serde_json::json!({
+            "version": release.tag.trim_start_matches(['v', 'V']),
+            "url": asset.url,
+            "signature": signature.trim(),
+        })).map_err(|_| "更新信息无效")?.ok_or("请重新检查更新")?;
+    let bytes = download(&client, asset, Some(&on_progress)).await?;
+    ensure_idle(&app)?;
+    let _ = on_progress.send(UpdateProgress::Installing);
+    tauri::async_runtime::spawn_blocking(move || update.install(bytes)).await
+        .map_err(|_| "安装失败，请重试")?.map_err(|error| {
+            use tauri_plugin_updater::Error;
+            match error {
+                Error::Minisign(_) | Error::Base64(_) | Error::SignatureUtf8(_)
+                | Error::SignedVersionMismatch { .. } | Error::MissingSignedVersion => "更新签名无效",
+                Error::AuthenticationFailed => "安装未获授权",
+                _ => "安装失败，请重试",
+            }
+        })?;
+    app.request_restart();
+    Ok(())
 }
 
-async fn save_download(mut response: reqwest::Response, asset: &Asset, directory: &std::path::Path, on_progress: &Channel<DownloadProgress>) -> Result<PathBuf, String> {
-    tokio::fs::create_dir_all(&directory).await.map_err(|_| "无法创建下载目录")?;
-    let temporary = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建下载文件")?;
-    let mut file = tokio::fs::File::from_std(temporary.reopen().map_err(|_| "无法写入下载文件")?);
+async fn download(client: &Client, asset: &Asset, progress: Option<&Channel<UpdateProgress>>) -> Result<Vec<u8>, String> {
+    let response = client.get(&asset.url).timeout(Duration::from_secs(3600)).send().await
+        .map_err(|_| "下载失败，请重试")?.error_for_status().map_err(|_| "下载失败，请重试")?;
+    read_download(response, asset, progress).await
+}
+
+async fn read_download(mut response: reqwest::Response, asset: &Asset, progress: Option<&Channel<UpdateProgress>>) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
     let mut downloaded = 0;
     let mut hasher = Sha256::new();
     let mut last_progress = std::time::Instant::now();
-    let _ = on_progress.send(DownloadProgress { downloaded, total: asset.size });
     while let Some(chunk) = response.chunk().await.map_err(|_| "下载中断，请重试")? {
         downloaded += chunk.len() as u64;
         if downloaded > asset.size { return Err("安装包大小不符，请重试".into()); }
         hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|_| "无法写入下载文件")?;
-        if last_progress.elapsed() >= Duration::from_millis(150) {
-            let _ = on_progress.send(DownloadProgress { downloaded, total: asset.size });
+        bytes.extend_from_slice(&chunk);
+        if let Some(channel) = progress && (downloaded == asset.size || last_progress.elapsed() >= Duration::from_millis(150)) {
+            let _ = channel.send(UpdateProgress::Downloading { downloaded, total: asset.size });
             last_progress = std::time::Instant::now();
         }
     }
@@ -244,19 +305,7 @@ async fn save_download(mut response: reqwest::Response, asset: &Asset, directory
         let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         if digest != &format!("sha256:{actual}") { return Err("安装包校验失败，请重试".into()); }
     }
-    file.sync_all().await.map_err(|_| "无法保存安装包")?;
-    drop(file);
-    let destination = directory.join(format!("{}-{}", asset.id, asset.name));
-    temporary.persist(&destination).map_err(|_| "无法保存安装包")?;
-    let _ = on_progress.send(DownloadProgress { downloaded, total: asset.size });
-    Ok(destination)
-}
-
-#[tauri::command]
-pub fn reveal_app_update(app: AppHandle, state: State<'_, Updates>) -> Result<(), String> {
-    let path = state.downloaded.lock().map_err(|_| "无法读取下载状态")?.clone().ok_or("请先下载更新")?;
-    if !path.is_file() { return Err("安装包已移除，请重新下载".into()); }
-    app.opener().reveal_item_in_dir(path).map_err(|_| "无法打开下载目录".into())
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -294,29 +343,58 @@ mod tests {
         assert!(!newer("nightly", "0.1.0"));
     }
 
+    fn release_with_assets(names: &[&str]) -> Release {
+        let mut release = changelog_releases("## [1.0.0] - 2026-12-12").remove(0);
+        for name in names {
+            for file in [name.to_string(), format!("{name}.sig")] {
+                release.assets.push(Asset {
+                    id: release.assets.len() as u64 + 1, size: 12, digest: None,
+                    url: format!("https://github.com/{REPOSITORY}/releases/download/v1.0.0/{file}"), name: file,
+                });
+            }
+        }
+        release
+    }
+
     #[test]
-    fn selects_only_compatible_installers() {
-        assert_eq!(asset_rank("AgentGroup_1.0.0_aarch64.dmg", "macos", "aarch64"), Some(0));
-        assert_eq!(asset_rank("AgentGroup_1.0.0_x64.dmg", "macos", "aarch64"), None);
-        assert_eq!(asset_rank("AgentGroup_universal.dmg", "macos", "x86_64"), Some(1));
-        assert_eq!(asset_rank("AgentGroup_x64-setup.exe", "windows", "x86_64"), Some(0));
-        assert_eq!(asset_rank("AgentGroup_arm64.msi", "windows", "x86_64"), None);
-        assert_eq!(asset_rank("AgentGroup_amd64.deb", "linux", "x86_64"), Some(1));
-        assert_eq!(asset_rank("AgentGroup_x86_64.AppImage", "linux", "x86_64"), Some(0));
-        assert_eq!(asset_rank("AgentGroup_x86_64.AppImage.sig", "linux", "x86_64"), None);
-        assert_eq!(asset_rank("AgentGroup.app.tar.gz", "macos", "aarch64"), None);
+    fn selects_signed_updates_for_the_installed_bundle_and_architecture() {
+        use BundleType::*;
+        let cases = [
+            (App, "aarch64", "AgentGroup_aarch64.app.tar.gz"),
+            (App, "x86_64", "AgentGroup_x64.app.tar.gz"),
+            (Nsis, "x86_64", "AgentGroup_x64-setup.exe"),
+            (Msi, "aarch64", "AgentGroup_arm64_en-US.msi"),
+            (Deb, "x86_64", "AgentGroup_amd64.deb"),
+            (Rpm, "x86_64", "AgentGroup.x86_64.rpm"),
+            (AppImage, "x86_64", "AgentGroup_amd64.AppImage"),
+        ];
+        let mut release = release_with_assets(&["AgentGroup_universal.app.tar.gz"]);
+        assert!(signed_asset(&release, App, "aarch64").is_some());
+        release.assets.extend(release_with_assets(&cases.each_ref().map(|case| case.2)).assets);
+        for (bundle, arch, name) in cases {
+            let (asset, signature) = signed_asset(&release, bundle, arch).unwrap();
+            assert_eq!(asset.name, name);
+            assert_eq!(signature.name, format!("{name}.sig"));
+        }
+        assert!(signed_asset(&release, Msi, "x86_64").is_none());
+        assert!(signed_asset(&release, AppImage, "aarch64").is_none());
     }
 
     #[test]
     fn rejects_untrusted_downloads_and_paths() {
-        let mut asset = Asset { id: 1, name: "AgentGroup_x64.dmg".into(), size: 12, digest: None,
-            url: format!("https://github.com/{REPOSITORY}/releases/download/v1.0.0/AgentGroup_x64.dmg") };
-        assert!(valid_asset(&asset));
-        asset.name = "../escape.dmg".into();
-        assert!(!valid_asset(&asset));
-        asset.name = "AgentGroup_x64.dmg".into();
-        asset.url = "https://example.com/file.dmg".into();
-        assert!(!valid_asset(&asset));
+        let rejected = |release: &Release| signed_asset(release, BundleType::App, "aarch64").is_none();
+        assert!(rejected(&release_with_assets(&["AgentGroup_aarch64.dmg", "../escape_aarch64.app.tar.gz", "AgentGroup.app.tar.gz"])));
+        let mut release = release_with_assets(&["AgentGroup_aarch64.app.tar.gz"]);
+        release.assets[0].size = MAX_UPDATE_SIZE + 1;
+        assert!(rejected(&release));
+        release.assets[0].size = 12;
+        release.tag = "v2.0.0".into();
+        assert!(rejected(&release));
+        release.tag = "v1.0.0".into();
+        release.assets[1].url = "https://example.com/file.sig".into();
+        assert!(rejected(&release));
+        release.assets.pop();
+        assert!(rejected(&release));
     }
 
     #[test]
@@ -328,11 +406,18 @@ mod tests {
             "assets": [{ "id": 2, "name": "AgentGroup_aarch64.dmg", "size": 3,
                 "browser_download_url": "https://github.com/listensay/AgentGroup/releases/download/v0.2.0/AgentGroup_aarch64.dmg" }]
         })).unwrap();
-        assert!(valid_asset(&release.assets[0]));
+        assert!(valid_asset(&release.assets[0], &release.tag));
         let serialized = serde_json::to_value(&release).unwrap();
         assert_eq!(serialized["tag"], "v0.2.0");
         assert_eq!(serialized["publishedAt"], "2026-12-12T00:00:00Z");
         assert!(serialized["assets"][0]["url"].as_str().unwrap().starts_with("https://github.com/"));
+    }
+
+    #[test]
+    fn progress_matches_frontend_contract() {
+        let download = UpdateProgress::Downloading { downloaded: 1, total: 3 };
+        assert_eq!(serde_json::to_value(download).unwrap(), serde_json::json!({"phase":"downloading","downloaded":1,"total":3}));
+        assert_eq!(serde_json::to_value(UpdateProgress::Installing).unwrap(), serde_json::json!({"phase":"installing"}));
     }
 
     async fn response() -> reqwest::Response {
@@ -350,22 +435,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_validate_content_and_clean_up_failed_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let asset = Asset { id: 1, name: "AgentGroup_aarch64.dmg".into(), size: 3, url: String::new(),
+    async fn downloads_validate_content_before_installation() {
+        let asset = Asset { id: 1, name: "AgentGroup_aarch64.app.tar.gz".into(), size: 3, url: String::new(),
             digest: Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()) };
         let channel = Channel::new(|_| Ok(()));
-        let path = save_download(response().await, &asset, directory.path(), &channel).await.unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
-        // A retry can replace an earlier download only after validation succeeds.
-        save_download(response().await, &asset, directory.path(), &channel).await.unwrap();
+        assert_eq!(read_download(response().await, &asset, Some(&channel)).await.unwrap(), b"abc");
         let corrupt = Asset { digest: Some("sha256:invalid".into()), ..asset.clone() };
-        assert!(save_download(response().await, &corrupt, directory.path(), &channel).await.unwrap_err().contains("校验失败"));
+        assert!(read_download(response().await, &corrupt, None).await.unwrap_err().contains("校验失败"));
         for size in [2, 4] {
             let mismatch = Asset { size, ..asset.clone() };
-            assert!(save_download(response().await, &mismatch, directory.path(), &channel).await.is_err());
+            assert!(read_download(response().await, &mismatch, None).await.is_err());
         }
-        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

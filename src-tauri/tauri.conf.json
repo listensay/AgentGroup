@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AgentGroup",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "identifier": "com.agentgroup.app",
   "build": {
     "beforeDevCommand": "npm run assets:dev",
@@ -27,6 +27,12 @@
     }
   },
   "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI1ODRGREE2MzhBRTEwQUMKUldTc0VLNDRwdjJFdFllb1B0MnJuM1ZVNUJjM0RGbjRkZUNvMDF0dExlYkNoRTFKZUFJbTkzN2wK",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/listensay/AgentGroup/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    },
     "opener": {
       "requireLiteralLeadingDot": false
     }

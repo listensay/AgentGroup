@@ -23,10 +23,9 @@ interface ReleasePage {
   hasMore: boolean;
 }
 
-interface DownloadProgress {
-  downloaded: number;
-  total: number;
-}
+type UpdateProgress =
+  | { phase: "downloading"; downloaded: number; total: number }
+  | { phase: "installing" };
 
 const checkInterval = 6 * 60 * 60 * 1000;
 
@@ -41,19 +40,18 @@ export function useUpdates() {
   const [hasMore, setHasMore] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
-  const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [downloadedAsset, setDownloadedAsset] = useState<number | null>(null);
-  const [downloadError, setDownloadError] = useState("");
-  const busy = useRef({ checking: false, history: false, download: false });
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState("");
+  const busy = useRef({ checking: false, history: false, updating: false });
   const lastAttempt = useRef(0);
 
   const check = useCallback(async () => {
-    if (busy.current.checking || busy.current.download) return;
+    if (busy.current.checking || busy.current.updating) return;
     busy.current.checking = true;
     lastAttempt.current = Date.now();
     setChecking(true);
     setCheckError("");
+    setUpdateError("");
     try {
       const next = await invoke<UpdateReport>("check_app_update");
       setReport(next);
@@ -107,41 +105,31 @@ export function useUpdates() {
     }
   }, []);
 
-  async function download() {
+  async function install() {
     const asset = report?.asset;
-    if (!asset || !report.available || busy.current.download || busy.current.checking) return;
-    busy.current.download = true;
-    setDownloading(true);
-    setDownloadedAsset(null);
-    setDownloadError("");
-    setProgress({ downloaded: 0, total: asset.size });
-    const onProgress = new Channel<DownloadProgress>();
+    if (!asset || !report.available || busy.current.updating || busy.current.checking) return;
+    busy.current.updating = true;
+    setUpdateError("");
+    setCheckError("");
+    setProgress({ phase: "downloading", downloaded: 0, total: asset.size });
+    const onProgress = new Channel<UpdateProgress>();
     onProgress.onmessage = setProgress;
     try {
-      await invoke<string>("download_app_update", { assetId: asset.id, onProgress });
-      setDownloadedAsset(asset.id);
+      await invoke("install_app_update", { assetId: asset.id, onProgress });
+      setProgress({ phase: "installing" });
     } catch (cause) {
-      setDownloadError(String(cause));
+      busy.current.updating = false;
+      setProgress(null);
+      setUpdateError(String(cause));
     } finally {
-      busy.current.download = false;
-      setDownloading(false);
-    }
-  }
-
-  async function reveal() {
-    setDownloadError("");
-    try { await invoke("reveal_app_update"); }
-    catch (cause) {
-      setDownloadedAsset(null);
-      setDownloadError(String(cause));
+      onProgress.onmessage = () => {};
     }
   }
 
   return {
     currentVersion, report, checking, checkError, checkedAt, check,
     releases, historyPage, hasMore, historyLoading, historyError, loadHistory,
-    downloading, progress, downloaded: !!report?.asset && downloadedAsset === report.asset.id,
-    downloadError, download, reveal,
+    progress, updateError, install,
   };
 }
 

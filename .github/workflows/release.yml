@@ -132,9 +132,10 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          args: --target ${{ matrix.target }} ${{ steps.macos_signing.outputs.extra_args }}
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json ${{ steps.macos_signing.outputs.extra_args }}
       - name: Verify macOS bundle signature
         if: runner.os == 'macOS'
         shell: bash

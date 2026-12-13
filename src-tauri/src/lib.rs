@@ -57,6 +57,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<terminal::Terminals>().stop_all();
@@ -76,8 +77,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             updates::check_app_update,
             updates::get_app_releases,
-            updates::download_app_update,
-            updates::reveal_app_update,
+            updates::install_app_update,
             environment::detect_cli_environment,
             environment::get_cli_models,
             workbench::get_member_workbench,

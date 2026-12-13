@@ -12,7 +12,7 @@ AgentGroup 是一款桌面 AI 群聊应用。每个项目关联一个本机目�
 | 回复队列 | Bot 加载状态显示在名字下方，支持重试或移除失败任务 |
 | CLI 终端 | 在 Bot 聊天气泡中操作 CLI，保留终端颜色、代码和 diff 高亮，支持输入与停止执行。执行失败后停止本次请求的后续任务 |
 | 设置 | 切换浅色或深色主题，检测本机 CLI 的安装状态 |
-| 软件更新 | 启动后及每 6 小时检查 GitHub 正式版本，有更新时在设置菜单显示蓝点；支持手动检查、下载安装包和查看更新记录 |
+| 软件更新 | 启动后及每 6 小时检查 GitHub 正式版本，有更新时在设置菜单显示蓝点。选择「更新并重启」后自动下载、校验签名、安装并重启，支持手动检查和查看更新记录 |
 
 ## 技术栈
 
@@ -54,6 +54,8 @@ npm run build
 ## 版本发布
 
 更新记录统一维护在 [`CHANGELOG.md`](CHANGELOG.md)，版本标题格式为 `## [X.Y.Z] - YYYY-MM-DD`，最新版本放在最前。应用内置该文件，支持离线查看历史记录；GitHub Release 说明从对应版本条目提取。
+
+首次发布前，将与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 配对的私钥内容存入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，并妥善备份私钥。发布时保留各平台更新包及其同名 `.sig` 文件。尚未集成自动更新的旧版客户端需手动升级一次。
 
 同步更新 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号及锁文件后，推送对应的 `vX.Y.Z` 标签。GitHub Actions 会构建 macOS（Apple Silicon、Intel）、Windows x64 和 Linux x64 安装包，并创建 Release 草稿。macOS 默认执行本地 ad-hoc 签名并校验包体签名完整性；如在仓库 Secrets 中配置 Apple Developer ID 签名与公证凭据，工作流会自动启用正式签名与公证。检查安装包后发布 Release，应用即可检测新版本，预发布版本不参与检查。
 
