@@ -2,9 +2,9 @@ use rusqlite::{Transaction, params};
 
 use super::{
     ClaimResult, CollaborationContext, CollaborationTask, FALLBACK_TASK_TITLE, JobContext,
-    MAX_REWORK_ROUNDS, RESULT_SUMMARY_MAX_CHARS,
+    RESULT_SUMMARY_MAX_CHARS,
     decision::{Decision, normalize_decision, validate_acyclic},
-    protocol::{RawCollabDecision, extract_collab_block, parse_legacy_mentions},
+    protocol::{RawCollabDecision, extract_collab_block, parse_legacy_mentions, worker_handoff},
     recovery::apply_rework,
     scheduler::schedule_next_task,
     short_title,
@@ -35,7 +35,8 @@ pub(crate) fn handle_output(
         let Some(task) = ctx.current_task.clone() else {
             return Ok(Err("协作任务已不存在".to_owned()));
         };
-        handle_worker_output(tx, job, &ctx, &task, body, raw_block, model, terminal)
+        let decision = raw_block.or_else(|| worker_handoff(&raw_text, &ctx).map(Ok));
+        handle_worker_output(tx, job, &ctx, &task, body, decision, model, terminal)
     }
 }
 
@@ -97,7 +98,7 @@ fn handle_coordinator_output(
             if body.trim().is_empty() {
                 return Ok(Err("CLI 未返回回复".to_owned()));
             }
-            let (clean_body, mention_delegates) =
+            let (clean_body, mention_delegates, withheld) =
                 parse_legacy_mentions(&body, &ctx.participants, job.agent_id);
             let display_body = if clean_body.is_empty() {
                 body.clone()
@@ -150,7 +151,7 @@ fn handle_coordinator_output(
             } else {
                 let mut position = 1i64;
                 for member in &ctx.participants {
-                    if member.id == job.agent_id {
+                    if member.id == job.agent_id || withheld.contains(&member.id) {
                         continue;
                     }
                     let key = format!("T{position}");
@@ -632,22 +633,9 @@ fn handle_worker_output(
             let mut added_keys = Vec::new();
             let waiting_on_delegates = !wait_for_keys.is_empty();
 
-            if waiting_on_delegates && ctx.collaboration.rework_count >= MAX_REWORK_ROUNDS {
-                tx.execute(
-                    "UPDATE collaboration_tasks SET status='failed', error='协作返工次数已达上限', last_error='协作返工次数已达上限' WHERE id=?",
-                    [current.id],
-                )?;
-                tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.job_id])?;
-                touch_collaboration(tx, job.collaboration_id, "failed")?;
-                return Ok(Ok(evicted));
-            }
-
+            let repeats_member = delegates.iter().any(|item| ctx.can_revisit(&item.agent_id));
             for item in delegates {
-                let existing_for_bot = ctx
-                    .tasks
-                    .iter()
-                    .find(|task| task.agent_id.as_deref() == Some(item.agent_id.as_str()));
-                if let Some(existing) = existing_for_bot
+                if let Some(existing) = ctx.pending_task(&item.agent_id)
                     && !waiting_on_delegates
                 {
                     if existing.status == "waiting" && existing.title == FALLBACK_TASK_TITLE {
@@ -723,11 +711,15 @@ fn handle_worker_output(
                 }
             }
 
-            if waiting_on_delegates && !wait_targets.is_empty() {
+            if (waiting_on_delegates && !wait_targets.is_empty())
+                || (repeats_member && !added_keys.is_empty())
+            {
                 tx.execute(
                     "UPDATE collaborations SET rework_count=rework_count+1 WHERE id=?",
                     [job.collaboration_id],
                 )?;
+            }
+            if waiting_on_delegates && !wait_targets.is_empty() {
                 let mut next_deps = current.depends_on.clone();
                 for key in wait_targets {
                     if !next_deps.contains(&key) {

@@ -11,7 +11,6 @@ import {
   ChevronUp,
   Clock,
   Crosshair,
-  Pencil,
   Plus,
   RotateCcw,
   SkipForward,
@@ -73,7 +72,6 @@ interface DetailsProps {
   onMention: (id: AgentId) => void;
   onReferenceFile?: (relativePath: string) => void;
   onAddMembers: (trigger: HTMLButtonElement) => void;
-  onEditGroup: (trigger: HTMLButtonElement) => void;
   onLocate: (target: LocateTarget) => void;
   onCancelCollaboration: (id: number) => Promise<boolean>;
   onRetryJob: (id: number) => Promise<boolean>;
@@ -310,7 +308,6 @@ export function GroupDetails({
   onMention,
   onReferenceFile,
   onAddMembers,
-  onEditGroup,
   onLocate,
   onCancelCollaboration,
   onRetryJob,
@@ -319,7 +316,6 @@ export function GroupDetails({
   const gitRefreshSignal = `${messages.length}:${group.jobs.map((job) => `${job.id}:${job.status}`).join(",")}`;
   const [selectedCollaborationId, setSelectedCollaborationId] = useState<number | null>(null);
   const [expandedTaskIds, setExpandedTaskIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [requirementExpanded, setRequirementExpanded] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const { busy: cancelling, run: runCancel } = usePendingAction();
   const { busy: retryingPlanning, run: runRetryPlanning } = usePendingAction();
@@ -327,7 +323,6 @@ export function GroupDetails({
   useEffect(() => {
     setSelectedCollaborationId(null);
     setExpandedTaskIds(new Set());
-    setRequirementExpanded(false);
     setCancelDialogOpen(false);
   }, [group.id]);
 
@@ -375,8 +370,6 @@ export function GroupDetails({
   const coordinatorName = activeCollaboration?.coordinatorId
     ? (agents[activeCollaboration.coordinatorId]?.name ?? activeCollaboration.coordinatorId)
     : null;
-  const trimmedTopic = group.topic.trim();
-  const topicExpandable = trimmedTopic.length > 96 || trimmedTopic.includes("\n");
 
   function selectRoundByIndex(nextIndex: number) {
     const target = collaborations[nextIndex];
@@ -476,7 +469,7 @@ export function GroupDetails({
                     <div className="flex flex-wrap items-center gap-1.5">
                       {activeCollaboration.reworkCount > 0 && (
                         <Badge variant="orange" className="px-1.5 py-0.5 text-[12px] tracking-normal tabular-nums">
-                          返工 {activeCollaboration.reworkCount}/{activeCollaboration.maxReworkRounds}
+                          返工 {activeCollaboration.reworkCount} 次
                         </Badge>
                       )}
                       {summary.failed > 0 && (
@@ -615,54 +608,6 @@ export function GroupDetails({
             refreshSignal={gitRefreshSignal}
             onReferenceFile={onReferenceFile}
           />
-
-          <Separator />
-
-          <section aria-label="群组需求">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-sans text-[14px] font-semibold leading-5 text-foreground">群组需求</h2>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="编辑需求"
-                    onClick={(event) => onEditGroup(event.currentTarget)}
-                  >
-                    <Pencil className="size-4" aria-hidden="true" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>编辑需求</TooltipContent>
-              </Tooltip>
-            </div>
-            {trimmedTopic ? (
-              <div className="mt-2.5 rounded-cards border border-border bg-secondary/35 p-3">
-                <p
-                  className={cn(
-                    "select-text whitespace-pre-wrap wrap-anywhere text-[14px] leading-6 text-foreground",
-                    !requirementExpanded && "line-clamp-4",
-                  )}
-                >
-                  {trimmedTopic}
-                </p>
-                {topicExpandable && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="-ml-2 mt-1 h-7 px-2 text-[14px] text-primary"
-                    onClick={() => setRequirementExpanded((current) => !current)}
-                    aria-expanded={requirementExpanded}
-                  >
-                    {requirementExpanded ? "收起" : "展开"}
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <p className="mt-2.5 text-[14px] leading-5 text-muted-foreground">暂无需求</p>
-            )}
-          </section>
 
           <Separator />
 

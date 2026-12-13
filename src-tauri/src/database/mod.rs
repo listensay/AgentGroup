@@ -1334,7 +1334,6 @@ mod tests {
                 assert_eq!(collab.participants, vec!["planner", "programmer"]);
                 assert_eq!(collab.status, "active");
                 assert_eq!(collab.rework_count, 1);
-                assert_eq!(collab.max_rework_rounds, crate::collaboration::MAX_REWORK_ROUNDS);
                 assert_eq!(collab.continuation_note.as_deref(), Some("补充依赖展示"));
                 assert!(collab.updated_at > 0);
                 assert_eq!(collab.tasks.len(), 2);
@@ -1357,10 +1356,7 @@ mod tests {
                 assert_eq!(group_one.jobs[0].collaboration_task_id, Some(second_task_id));
 
                 let serialized = serde_json::to_value(&workspace)?;
-                assert_eq!(
-                    serialized["collaborations"][0]["maxReworkRounds"],
-                    crate::collaboration::MAX_REWORK_ROUNDS
-                );
+                assert_eq!(serialized["collaborations"][0]["reworkCount"], 1);
                 assert_eq!(serialized["collaborations"][0]["tasks"][1]["taskKey"], "R1");
                 assert_eq!(
                     serialized["collaborations"][0]["tasks"][1]["dependsOn"][0],

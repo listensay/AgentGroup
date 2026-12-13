@@ -87,7 +87,6 @@ export interface Collaboration {
   participants: AgentId[];
   status: CollaborationStatus;
   reworkCount: number;
-  maxReworkRounds: number;
   continuationNote: string | null;
   updatedAt: number;
   tasks: CollaborationTask[];

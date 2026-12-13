@@ -21,7 +21,6 @@ pub(crate) use store::{claim_task, load_tasks};
 
 use crate::database::Agent;
 
-pub(crate) const MAX_REWORK_ROUNDS: i64 = 3;
 pub(super) const RESULT_SUMMARY_MAX_CHARS: usize = 600;
 pub(super) const FALLBACK_TASK_TITLE: &str = "确认本轮待办";
 
@@ -74,6 +73,22 @@ pub(crate) struct CollaborationContext {
     pub tasks: Vec<CollaborationTask>,
     pub current_task: Option<CollaborationTask>,
     pub agent_id: String,
+}
+
+impl CollaborationContext {
+    fn pending_task(&self, agent_id: &str) -> Option<&CollaborationTask> {
+        self.tasks.iter().find(|task| {
+            task.agent_id.as_deref() == Some(agent_id)
+                && matches!(task.status.as_str(), "waiting" | "queued" | "running")
+        })
+    }
+
+    fn can_revisit(&self, agent_id: &str) -> bool {
+        self.pending_task(agent_id).is_none()
+            && self.tasks.iter().any(|task| {
+                task.agent_id.as_deref() == Some(agent_id) && task.status == "completed"
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

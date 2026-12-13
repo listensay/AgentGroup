@@ -2,13 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   ExternalLink,
   GitBranch,
   Hash,
-  Maximize2,
   RefreshCw,
 } from "lucide-react";
 
@@ -32,7 +29,7 @@ import {
 import { cn } from "@/lib/utils";
 import { getProjectGitChanges, getProjectGitDiff } from "@/lib/workspace";
 
-const INITIAL_VISIBLE_FILES = 8;
+const MAX_VISIBLE_FILES = 3;
 
 export interface GitChangesPanelProps {
   project?: Project;
@@ -45,12 +42,10 @@ function DiffCodeView({
   diff,
   loading,
   error,
-  compact = false,
 }: {
   diff: GitFileDiff | null;
   loading: boolean;
   error: string;
-  compact?: boolean;
 }) {
   const lines = useMemo(() => (diff ? parseUnifiedDiff(diff.diff) : []), [diff]);
 
@@ -79,12 +74,7 @@ function DiffCodeView({
 
   return (
     <div className="select-text">
-      <div
-        className={cn(
-          "min-w-max font-mono",
-          compact ? "text-[12px] leading-5" : "text-[13px] leading-6",
-        )}
-      >
+      <div className="min-w-max font-mono text-[13px] leading-6">
         {lines.map((line, index) => {
           if (line.kind === "hunk") {
             return (
@@ -101,36 +91,24 @@ function DiffCodeView({
             <div
               key={index}
               className={cn(
-                "grid items-baseline",
-                compact ? "grid-cols-[auto_1fr]" : "grid-cols-[auto_auto_1fr]",
+                "grid grid-cols-[auto_auto_1fr] items-baseline",
                 line.kind === "add" && "bg-specimen-green/65 text-foreground",
                 line.kind === "del" && "bg-destructive/10 text-foreground",
                 line.kind === "context" && "text-foreground/85",
               )}
             >
-              {compact ? (
-                <span
-                  aria-hidden="true"
-                  className="w-8 shrink-0 select-none border-r border-separator/50 pr-1.5 text-right text-muted-foreground/80 tabular-nums"
-                >
-                  {line.newLine ?? line.oldLine ?? ""}
-                </span>
-              ) : (
-                <>
-                  <span
-                    aria-hidden="true"
-                    className="w-9 shrink-0 select-none pr-1.5 text-right text-muted-foreground/80 tabular-nums"
-                  >
-                    {line.oldLine ?? ""}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="w-9 shrink-0 select-none border-r border-separator/50 pr-1.5 text-right text-muted-foreground/80 tabular-nums"
-                  >
-                    {line.newLine ?? ""}
-                  </span>
-                </>
-              )}
+              <span
+                aria-hidden="true"
+                className="w-9 shrink-0 select-none pr-1.5 text-right text-muted-foreground/80 tabular-nums"
+              >
+                {line.oldLine ?? ""}
+              </span>
+              <span
+                aria-hidden="true"
+                className="w-9 shrink-0 select-none border-r border-separator/50 pr-1.5 text-right text-muted-foreground/80 tabular-nums"
+              >
+                {line.newLine ?? ""}
+              </span>
               <span className="whitespace-pre px-2">
                 <span
                   aria-hidden="true"
@@ -183,7 +161,6 @@ export function GitChangesPanel({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [userScope, setUserScope] = useState<GitChangeScope | null>(null);
-  const [showAllFiles, setShowAllFiles] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
@@ -191,24 +168,47 @@ export function GitChangesPanel({
   const [diffError, setDiffError] = useState("");
   const [openError, setOpenError] = useState("");
   const [copiedDiff, setCopiedDiff] = useState(false);
+  const fileListRef = useRef<HTMLUListElement>(null);
   const requestSeq = useRef(0);
   const diffSeq = useRef(0);
+  const openSeq = useRef(0);
+  const copySeq = useRef(0);
   const copyTimer = useRef<number | null>(null);
   const closingToComposer = useRef(false);
 
+  const resetOpenError = useCallback(() => {
+    openSeq.current += 1;
+    setOpenError("");
+  }, []);
+
+  const resetCopiedDiff = useCallback(() => {
+    copySeq.current += 1;
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+    setCopiedDiff(false);
+  }, []);
+
   useEffect(() => () => {
+    requestSeq.current += 1;
+    diffSeq.current += 1;
+    openSeq.current += 1;
+    copySeq.current += 1;
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
 
   useEffect(() => {
+    diffSeq.current += 1;
+    resetOpenError();
+    resetCopiedDiff();
     setUserScope(null);
-    setShowAllFiles(false);
     setSelectedPath(null);
     setDiffOpen(false);
     setDiffData(null);
+    setDiffLoading(false);
     setDiffError("");
-    setOpenError("");
-  }, [groupId, project?.id]);
+  }, [groupId, project?.id, resetOpenError, resetCopiedDiff]);
 
   const refresh = useCallback(async () => {
     if (!project) {
@@ -257,7 +257,13 @@ export function GitChangesPanel({
     [overview, effectiveScope],
   );
   const summary = useMemo(() => summarizeGitFiles(scopedFiles), [scopedFiles]);
-  const visibleFiles = showAllFiles ? scopedFiles : scopedFiles.slice(0, INITIAL_VISIBLE_FILES);
+  const scrollable = scopedFiles.length > MAX_VISIBLE_FILES;
+
+  useEffect(() => {
+    if (fileListRef.current) {
+      fileListRef.current.scrollTop = 0;
+    }
+  }, [groupId, project?.id, effectiveScope]);
 
   const selectedFile = useMemo(
     () => (selectedPath ? scopedFiles.find((file) => file.path === selectedPath) ?? null : null),
@@ -266,12 +272,16 @@ export function GitChangesPanel({
 
   useEffect(() => {
     if (selectedPath && !selectedFile) {
+      diffSeq.current += 1;
+      resetOpenError();
+      resetCopiedDiff();
       setSelectedPath(null);
       setDiffData(null);
+      setDiffLoading(false);
       setDiffError("");
       setDiffOpen(false);
     }
-  }, [selectedPath, selectedFile]);
+  }, [selectedPath, selectedFile, resetOpenError, resetCopiedDiff]);
 
   const loadDiff = useCallback(async (file: GitChangedFile) => {
     if (!project) return;
@@ -295,36 +305,62 @@ export function GitChangesPanel({
   }, [project, groupId, effectiveScope]);
 
   useEffect(() => {
-    if (!selectedFile) {
-      setDiffData(null);
-      setDiffError("");
-      return;
-    }
+    if (!diffOpen || !selectedFile) return;
     void loadDiff(selectedFile);
-  }, [selectedFile, loadDiff, overview]);
+  }, [diffOpen, selectedFile, loadDiff, overview]);
+
+  function openFileDiff(filePath: string) {
+    if (diffOpen && filePath === selectedPath) return;
+    diffSeq.current += 1;
+    resetOpenError();
+    resetCopiedDiff();
+    if (filePath !== selectedPath) {
+      setDiffData(null);
+    }
+    setDiffError("");
+    setDiffLoading(true);
+    setSelectedPath(filePath);
+    setDiffOpen(true);
+  }
+
+  function handleDiffOpenChange(open: boolean) {
+    setDiffOpen(open);
+    if (!open) {
+      diffSeq.current += 1;
+      setDiffLoading(false);
+      resetOpenError();
+      resetCopiedDiff();
+    }
+  }
 
   function openLocalFile(file: GitChangedFile) {
+    const seq = ++openSeq.current;
     setOpenError("");
     void openPath(file.absolutePath).catch(() => {
+      if (seq !== openSeq.current) return;
       setOpenError("无法打开文件");
     });
   }
 
-  function referenceInComposer(file: GitChangedFile, closeModal = false) {
+  function referenceInComposer(file: GitChangedFile) {
     if (!onReferenceFile) return;
-    if (closeModal) {
-      closingToComposer.current = true;
-      setDiffOpen(false);
-    }
+    closingToComposer.current = true;
+    handleDiffOpenChange(false);
     onReferenceFile(file.displayPath);
   }
 
   function handleCopyDiff() {
     if (!diffData?.diff) return;
+    const seq = ++copySeq.current;
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
     void navigator.clipboard?.writeText(diffData.diff).then(() => {
+      if (seq !== copySeq.current) return;
       setCopiedDiff(true);
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => {
+        if (seq !== copySeq.current) return;
         setCopiedDiff(false);
         copyTimer.current = null;
       }, 1800);
@@ -442,28 +478,28 @@ export function GitChangesPanel({
             </div>
           </div>
 
-          <ul className="-mx-1.5 space-y-0.5" aria-label="变更文件列表">
-            {visibleFiles.map((file) => {
+          <ul
+            ref={fileListRef}
+            className={cn(
+              "-mx-1.5 max-h-[9.25rem] space-y-0.5 overflow-x-hidden overflow-y-auto",
+              scrollable && "pr-2.5",
+            )}
+            aria-label="变更文件列表"
+          >
+            {scopedFiles.map((file) => {
               const meta = gitStatusMeta(file.status);
               const { name, dir } = splitGitPath(file.displayPath);
-              const active = selectedFile?.path === file.path;
+              const active = diffOpen && selectedFile?.path === file.path;
               return (
-                <li key={file.path} className="group/git-file relative">
+                <li key={file.path}>
                   <button
                     type="button"
                     data-git-file={file.path}
-                    aria-expanded={active}
+                    aria-haspopup="dialog"
                     title={file.oldPath ? `${file.oldPath} → ${file.displayPath}` : file.displayPath}
-                    onClick={() => {
-                      setOpenError("");
-                      setSelectedPath((current) => (current === file.path ? null : file.path));
-                    }}
-                    onDoubleClick={() => {
-                      setSelectedPath(file.path);
-                      setDiffOpen(true);
-                    }}
+                    onClick={() => openFileDiff(file.path)}
                     className={cn(
-                      "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-nav px-2 py-1.5 text-left transition-colors hover:bg-interaction-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                      "flex h-12 w-full min-w-0 cursor-pointer items-center gap-2 rounded-nav px-2 py-1.5 text-left transition-colors hover:bg-interaction-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
                       active && "bg-accent text-foreground",
                     )}
                   >
@@ -483,101 +519,10 @@ export function GitChangesPanel({
               );
             })}
           </ul>
-
-          {scopedFiles.length > INITIAL_VISIBLE_FILES && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="-ml-1.5 h-7 gap-1 px-2 text-[12px] text-primary"
-              aria-expanded={showAllFiles}
-              onClick={() => setShowAllFiles((current) => !current)}
-            >
-              {showAllFiles ? "收起文件列表" : `展开全部 ${scopedFiles.length} 个文件`}
-              {showAllFiles
-                ? <ChevronUp className="size-3.5" aria-hidden="true" />
-                : <ChevronDown className="size-3.5" aria-hidden="true" />}
-            </Button>
-          )}
-
-          {selectedFile && (
-            <div
-              data-slot="git-inline-diff"
-              className="overflow-hidden rounded-cards border border-border bg-card"
-            >
-              <div className="flex items-center justify-between gap-1.5 border-b border-separator bg-secondary/45 px-2.5 py-1.5">
-                <span
-                  className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-foreground"
-                  title={selectedFile.displayPath}
-                >
-                  {selectedFile.displayPath}
-                </span>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  {selectedFile.status !== "D" && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          className="size-6"
-                          aria-label={`打开文件 ${selectedFile.displayPath}`}
-                          onClick={() => openLocalFile(selectedFile)}
-                        >
-                          <ExternalLink className="size-3.5" aria-hidden="true" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>打开本地文件</TooltipContent>
-                    </Tooltip>
-                  )}
-                  {onReferenceFile && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          className="size-6"
-                          aria-label={`引用文件 ${selectedFile.displayPath}`}
-                          onClick={() => referenceInComposer(selectedFile)}
-                        >
-                          <Hash className="size-3.5" aria-hidden="true" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>引用到输入框</TooltipContent>
-                    </Tooltip>
-                  )}
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        className="size-6"
-                        aria-label="放大查看 Diff"
-                        onClick={() => setDiffOpen(true)}
-                      >
-                        <Maximize2 className="size-3.5" aria-hidden="true" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>放大查看</TooltipContent>
-                  </Tooltip>
-                </div>
-              </div>
-              <div className="max-h-60 overflow-auto">
-                <DiffCodeView diff={diffData} loading={diffLoading} error={diffError} compact />
-              </div>
-              {openError && (
-                <p role="alert" className="border-t border-separator px-2.5 py-1 text-[12px] text-destructive">
-                  {openError}
-                </p>
-              )}
-            </div>
-          )}
         </div>
       )}
 
-      <Dialog open={diffOpen && !!selectedFile} onOpenChange={setDiffOpen}>
+      <Dialog open={diffOpen && !!selectedFile} onOpenChange={handleDiffOpenChange}>
         <DialogContent
           className="w-[min(94vw,1080px)] max-w-5xl p-0 sm:p-0"
           bodyClassName="gap-0 overflow-hidden"
@@ -623,7 +568,7 @@ export function GitChangesPanel({
                       variant="outline"
                       size="sm"
                       className="h-8 gap-1.5 px-2.5 text-[14px]"
-                      onClick={() => referenceInComposer(selectedFile, true)}
+                      onClick={() => referenceInComposer(selectedFile)}
                     >
                       <Hash className="size-3.5" aria-hidden="true" />
                       引用到对话
@@ -646,6 +591,12 @@ export function GitChangesPanel({
                 </div>
               </div>
 
+              {openError && (
+                <p role="alert" className="shrink-0 border-b border-separator px-5 py-2 text-[12px] text-destructive">
+                  {openError}
+                </p>
+              )}
+
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 {scopedFiles.length > 1 && (
                   <aside
@@ -662,7 +613,7 @@ export function GitChangesPanel({
                             <button
                               type="button"
                               aria-current={active || undefined}
-                              onClick={() => setSelectedPath(file.path)}
+                              onClick={() => openFileDiff(file.path)}
                               className={cn(
                                 "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-nav px-2 py-1.5 text-left transition-colors hover:bg-interaction-hover",
                                 active && "bg-accent text-foreground",

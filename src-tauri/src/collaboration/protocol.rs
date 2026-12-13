@@ -2,10 +2,10 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 
-use super::ParticipantInfo;
-use crate::database::mentions;
+use super::{CollaborationContext, ParticipantInfo};
+use crate::replies::mention_assignments;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct RawCollabDecision {
     #[serde(default)]
     pub action: Option<String>,
@@ -171,76 +171,56 @@ pub(super) fn parse_legacy_mentions(
     text: &str,
     participants: &[ParticipantInfo],
     sender_id: &str,
-) -> (String, Vec<(String, String, String)>) {
+) -> (String, Vec<(String, String, String)>, HashSet<String>) {
     let members: Vec<(String, String)> = participants
         .iter()
         .map(|participant| (participant.id.clone(), participant.name.clone()))
         .collect();
-    let mut lines = Vec::new();
-    let mut offset = 0;
-    let mut fence: Option<(char, usize)> = None;
-    for line in text.split_inclusive('\n') {
-        let mut is_code = fence.is_some() || line.starts_with('\t') || line.starts_with("    ");
-        if let Some((open_marker, open_len)) = fence {
-            if let Some((marker, length, info)) = parse_fence(line)
-                && marker == open_marker
-                && length >= open_len
-                && info.is_empty()
-            {
-                fence = None;
-            }
-        } else if let Some((marker, length, _)) = parse_fence(line) {
-            fence = Some((marker, length));
-            is_code = true;
-        }
-        lines.push((offset, line.trim(), is_code));
-        offset += line.len();
-    }
-
-    let mut parsed = Vec::new();
-    let mut body_end = text.len();
-    for (offset, line, is_code) in lines.into_iter().rev() {
-        if line.is_empty() {
-            continue;
-        }
-        if is_code {
-            break;
-        }
-        let Some((range, recipient)) = mentions(line, &members)
-            .into_iter()
-            .next()
-            .filter(|(range, _)| range.start == 1)
-        else {
-            break;
-        };
-        let suffix = &line[range.end..];
-        if !suffix
-            .chars()
-            .next()
-            .is_some_and(|character| {
-                character.is_whitespace() || matches!(character, ':' | '：' | ',' | '，')
-            })
-        {
-            break;
-        }
-        let task = suffix
-            .trim_start()
-            .trim_start_matches([':', '：', ',', '，'])
-            .trim();
-        if task.is_empty() {
-            break;
-        }
-        if recipient != sender_id
-            && let Some(member) = participants
-                .iter()
-                .find(|participant| participant.id == recipient)
-        {
-            parsed.push((member.id.clone(), member.name.clone(), task.to_owned()));
-        }
-        body_end = offset;
-    }
-    parsed.reverse();
+    let (body, assignments, withheld) = mention_assignments(text, &members);
     let mut seen = HashSet::new();
-    parsed.retain(|(id, _, _)| seen.insert(id.clone()));
-    (text[..body_end].trim_end().to_owned(), parsed)
+    let mut parsed = Vec::new();
+    for assignment in assignments {
+        if crate::roles::can_assign(sender_id, &assignment.recipient)
+            && seen.insert(assignment.recipient.clone())
+            && let Some((id, name)) = members.iter().find(|(id, _)| id == &assignment.recipient)
+        {
+            parsed.push((id.clone(), name.clone(), assignment.task));
+        }
+    }
+    (body.to_owned(), parsed, withheld)
+}
+
+pub(super) fn worker_handoff(text: &str, ctx: &CollaborationContext) -> Option<RawCollabDecision> {
+    let (_, assignments, withheld) = parse_legacy_mentions(text, &ctx.participants, &ctx.agent_id);
+    let mut raw = RawCollabDecision::default();
+    let blocked = ctx.tasks.iter().any(|task| {
+        task.status == "waiting" && task.agent_id.as_ref().is_some_and(|id| withheld.contains(id))
+    });
+    if let [(id, name, task)] = assignments.as_slice()
+        && (ctx.can_revisit(id) || (blocked && ctx.pending_task(id).is_none()))
+    {
+        raw.action = Some("rework".into());
+        raw.target = Some(name.clone());
+        raw.task = Some(task.clone());
+        return Some(raw);
+    }
+    for (id, name, task) in assignments {
+        if blocked {
+            if ctx.pending_task(&id).is_some() {
+                continue;
+            }
+            raw.wait_for.push(name.clone());
+        }
+        raw.delegate.push(RawDelegate {
+            id: None,
+            bot: name,
+            task,
+            title: None,
+            depends_on: Vec::new(),
+        });
+    }
+    if blocked && raw.delegate.is_empty() {
+        raw.action = Some("fail".into());
+    }
+    (blocked || !raw.delegate.is_empty()).then_some(raw)
 }

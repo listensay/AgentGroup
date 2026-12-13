@@ -153,6 +153,7 @@ pub(crate) async fn generate_group_name(
         session_id: None,
         collaboration_id: None,
         collaboration_task_id: None,
+        dispatcher_id: None,
     };
     Ok(execute(app, &job).await?.text)
 }
@@ -243,7 +244,7 @@ pub(super) async fn execute(
             }
             "agy" => {
                 command.arg("--prompt-interactive").arg(format!(
-                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复（含 agentgroup-collab 协作决策块或需要派发的 @Bot任务）。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
+                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复（含需要派发的 agentgroup-tasks 任务块或 agentgroup-collab 协作决策块）。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
                     job.prompt
                 ));
             }

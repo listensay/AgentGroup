@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use super::{DbResult, collect_rows};
 use crate::{
     attachments::{self, MessageAttachment},
-    collaboration,
     environment,
     roles::{ROLES, Role},
 };
@@ -76,7 +75,6 @@ pub(super) struct Collaboration {
     pub(super) participants: Vec<String>,
     pub(super) status: String,
     pub(super) rework_count: i64,
-    pub(super) max_rework_rounds: i64,
     pub(super) continuation_note: Option<String>,
     pub(super) updated_at: i64,
     pub(super) tasks: Vec<CollaborationTask>,
@@ -309,7 +307,6 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     participants,
                     status: row.get(6)?,
                     rework_count: row.get(7)?,
-                    max_rework_rounds: collaboration::MAX_REWORK_ROUNDS,
                     continuation_note: row.get(8)?,
                     updated_at: row.get(9)?,
                     tasks: Vec::new(),

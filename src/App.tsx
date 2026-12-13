@@ -448,7 +448,6 @@ function App() {
       onMention={mention}
       onReferenceFile={referenceFile}
       onAddMembers={(trigger) => openGroupDialog({ type: "add-group-members", id: group.id }, trigger)}
-      onEditGroup={(trigger) => openGroupDialog({ type: "group-form", id: group.id, projectId: group.projectId }, trigger)}
       onLocate={locateConversationTarget}
       onCancelCollaboration={(id) => change({ type: "cancelCollaboration", id })}
       onRetryJob={(id) => change({ type: "retryJob", id })}

@@ -392,7 +392,7 @@ export function Composer({
             onDrop={handleDrop}
           >
             {replyQuote && (
-              <div className="flex min-w-0 items-center justify-between gap-2 rounded-sm border-l-2 border-primary bg-muted/70 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center justify-between gap-2 rounded-sm bg-muted/70 px-2.5 py-1.5">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
                     <Reply className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />

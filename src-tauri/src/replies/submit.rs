@@ -29,32 +29,32 @@ pub(super) fn save_reply(
     let mut text = reply.text.clone();
     let mut tasks = Vec::new();
     for assignment in &reply.assignments {
-        if !text.is_empty() {
+        if !assignment.inline && !text.is_empty() {
             text.push('\n');
         }
         if let Some((id, name)) = members.iter().find(|(id, _)| id == &assignment.recipient) {
-            write!(text, "@{name} {}", assignment.task.trim())?;
-            let already_assigned: bool = tx.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM messages WHERE group_id=? AND reply_to=? AND author_id=?
-                     UNION ALL
-                     SELECT 1 FROM reply_jobs j JOIN messages m ON m.id=j.message_id
-                     WHERE j.group_id=? AND j.agent_id=? AND coalesce(m.reply_to,m.id)=?
-                 )",
-                params![
-                    job.group_id,
-                    job.request_id,
-                    id,
-                    job.group_id,
-                    id,
-                    job.request_id
-                ],
-                |row| row.get(0),
-            )?;
-            if !already_assigned {
-                tasks.push((id, assignment.task.trim()));
+            if !assignment.inline {
+                write!(text, "@{name} {}", assignment.task.trim())?;
             }
+            let (pending, completed): (bool, bool) = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM reply_jobs j JOIN messages m ON m.id=j.message_id
+                     WHERE j.group_id=?1 AND j.agent_id=?2 AND coalesce(m.reply_to,m.id)=?3
+                 ), EXISTS(
+                     SELECT 1 FROM messages WHERE group_id=?1 AND reply_to=?3 AND author_id=?2
+                 )",
+                params![job.group_id, id, job.request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let follow_up = assignment.follow_up || job.dispatcher_id.as_ref() == Some(id);
+            if pending || (completed && !follow_up) {
+                continue;
+            }
+            tasks.push((id, assignment.task.trim()));
         } else {
+            if assignment.inline {
+                text.push('\n');
+            }
             write!(
                 text,
                 "任务未派发（Bot 不在群内）：{}",

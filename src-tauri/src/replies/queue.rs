@@ -137,7 +137,7 @@ pub(super) fn claim_with_data_dir(
         let (mut job, turn, request, request_quote_id, task, source_message_id, dispatcher_name) = tx.query_row(
             "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
                     request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
-                    j.collaboration_id, j.collaboration_task_id, request.quote_id
+                    j.collaboration_id, j.collaboration_task_id, request.quote_id, m.author_id
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
@@ -169,6 +169,7 @@ pub(super) fn claim_with_data_dir(
                     prompt,
                     attachments: Vec::new(),
                     session_id,
+                    dispatcher_id: row.get(18)?,
                     collaboration_id: row.get(15)?,
                     collaboration_task_id: row.get(16)?,
                 };

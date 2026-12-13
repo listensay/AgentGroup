@@ -112,7 +112,7 @@ pub(super) fn strip_dispatch_lines(text: &str, members: &[(String, String)]) -> 
     if let Some((body, _)) = normalized.rsplit_once("```agentgroup-tasks\n") {
         return body.trim().to_owned();
     }
-    Reply::mention_tasks(normalized, members)
+    Reply::mention_tasks(&normalized, members)
         .0
         .trim()
         .to_owned()
@@ -284,7 +284,13 @@ pub(super) fn append_standard_prompt(
     let mut handoff_lines = Vec::new();
     for (message_id, author, text) in handoffs {
         let cleaned = strip_dispatch_lines(&text, &job.members);
-        if cleaned.is_empty() {
+        if cleaned.is_empty()
+            || (message_id == input.source_message_id
+                && cleaned.starts_with('@')
+                && task
+                    .as_deref()
+                    .is_some_and(|task| task.contains('\n') && cleaned.ends_with(task)))
+        {
             continue;
         }
         let limit = if message_id == input.source_message_id {
@@ -313,7 +319,8 @@ pub(super) fn append_standard_prompt(
              UNION ALL
              SELECT coalesce(m.author_name,a.name) FROM messages m
              LEFT JOIN agents a ON a.id=m.author_id
-             WHERE m.group_id=? AND m.reply_to=? AND m.author_id IS NOT NULL AND m.author_id<>?",
+             WHERE m.group_id=? AND m.reply_to=? AND m.author_id IS NOT NULL AND m.author_id<>?
+               AND m.author_id IS NOT ?",
         )?;
         let mut assigned_rows = assigned_query.query(params![
             job.group_id,
@@ -321,7 +328,8 @@ pub(super) fn append_standard_prompt(
             job.agent_id,
             job.group_id,
             job.request_id,
-            job.agent_id
+            job.agent_id,
+            job.dispatcher_id
         ])?;
         let mut seen_assigned = HashSet::new();
         let mut assigned_names = Vec::new();
@@ -338,7 +346,8 @@ pub(super) fn append_standard_prompt(
                 assigned_names.join("、")
             )?;
         }
-        job.prompt.push_str("需要交接任务时，在回复末尾按依赖顺序另起一行，直接使用 @Bot名称 具体交代与交付物（每项一行、用上方完整名称、每个 Bot 只写一次，不加列表符号、代码块或标题；正文里的普通提及不会触发派发）。\n");
+        job.prompt.push_str("根据成员职责和本轮交付选择负责人。需要交接、返工或复核时，在回复末尾附加以下 JSON 任务块，recipient 填上方完整名称，每名成员只列一次。正文无需 @。\n```agentgroup-tasks\n[{\"recipient\":\"成员名称\",\"task\":\"具体任务和交付要求\"}]\n```\n");
+        job.prompt.push_str("有新问题可交还已完成工作的负责人，处理后需要复核时派回提出问题的成员。不要重复派发相同任务。仅汇报结果时不附任务块。\n");
     }
     Ok(())
 }

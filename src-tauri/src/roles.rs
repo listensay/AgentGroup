@@ -53,14 +53,14 @@ pub(crate) const ROLES: &[Role] = &[
         id: "programmer",
         name: "程序",
         specialty: "代码实现与修复",
-        boundary: "只编写和修改业务代码。需要编写测试、运行测试或验收时派给测试，需要绘图或制作素材时派给美术。",
+        boundary: "只编写和修改业务代码。需要编写测试、运行测试、验收或制作素材时，交给具备对应职责的成员。",
         cli: "codex",
     },
     Role {
         id: "tester",
         name: "测试",
         specialty: "测试与验收",
-        boundary: "编写和执行测试，复现问题并给出验收结果。向群组反馈需要程序修复的问题，不修改业务实现或制作素材。",
+        boundary: "编写和执行测试，复现问题并给出验收结果。发现问题时交给对应负责人修复，不修改业务实现或制作素材。",
         cli: "codex",
     },
     Role {
@@ -77,12 +77,7 @@ pub(crate) fn role(id: &str) -> Option<&'static Role> {
 }
 
 pub(crate) fn can_assign(sender: &str, recipient: &str) -> bool {
-    match sender {
-        "planner" => recipient != sender && recipient != "assistant",
-        "programmer" => matches!(recipient, "artist" | "tester"),
-        _ if role(sender).is_none() => sender != recipient && role(recipient).is_none(),
-        _ => false,
-    }
+    sender != recipient && sender != "assistant" && recipient != "assistant"
 }
 
 // Keep user-created names and IDs intact when upgrading an existing workspace.

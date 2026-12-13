@@ -41,7 +41,6 @@ function makeCollaboration(overrides: Partial<Collaboration> & Pick<Collaboratio
     participants: ["planner", "dev", "tester"],
     status: "active",
     reworkCount: 0,
-    maxReworkRounds: 3,
     continuationNote: null,
     updatedAt: overrides.id * 1000,
     tasks: [],

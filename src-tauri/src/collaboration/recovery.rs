@@ -3,8 +3,7 @@ use std::collections::HashSet;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{
-    CollaborationContext, CollaborationTask, JobContext, MAX_REWORK_ROUNDS,
-    RESULT_SUMMARY_MAX_CHARS,
+    CollaborationContext, CollaborationTask, JobContext, RESULT_SUMMARY_MAX_CHARS,
     decision::{allocate_key, validate_acyclic},
     protocol::has_continuation_intent,
     scheduler::schedule_next_task,
@@ -28,21 +27,12 @@ pub(super) fn apply_rework(
     rework_task: &str,
     resume_self: bool,
 ) -> DbResult<Result<usize, String>> {
-    let over_limit = ctx.collaboration.rework_count >= MAX_REWORK_ROUNDS;
-    let mut display_body = body.clone();
-    if over_limit {
-        if !display_body.is_empty() {
-            display_body.push('\n');
-        }
-        display_body.push_str("协作返工次数已达上限，已停止自动返工。");
-    }
-
-    let (msg_id, evicted) = if !display_body.trim().is_empty() {
+    let (msg_id, evicted) = if !body.trim().is_empty() {
         let (saved_id, count) = save_chat_message(
             tx,
             job,
             &ctx.collaboration.anchor_message_id,
-            &display_body,
+            &body,
             model,
             terminal,
         )?;
@@ -50,20 +40,6 @@ pub(super) fn apply_rework(
     } else {
         (None, 0)
     };
-
-    if over_limit {
-        tx.execute(
-            "UPDATE collaboration_tasks SET status='failed', result_message_id=coalesce(?,result_message_id), result_summary=coalesce(?,result_summary), error='协作返工次数已达上限', last_error='协作返工次数已达上限' WHERE id=?",
-            params![
-                msg_id.as_deref(),
-                (!body.trim().is_empty()).then(|| truncate_chars(&body, RESULT_SUMMARY_MAX_CHARS)),
-                current.id,
-            ],
-        )?;
-        tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.job_id])?;
-        touch_collaboration(tx, job.collaboration_id, "failed")?;
-        return Ok(Ok(evicted));
-    }
 
     let mut used_keys: HashSet<String> = ctx
         .tasks

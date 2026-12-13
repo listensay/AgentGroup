@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) use executor::generate_group_name;
+pub(crate) use parser::mention_assignments;
 pub(crate) use queue::{ReplyQueue, stop_blocked_jobs};
 
 pub(super) struct Job {
@@ -34,6 +35,7 @@ pub(super) struct Job {
     pub(super) prompt: String,
     pub(super) attachments: Vec<PathBuf>,
     pub(super) session_id: Option<String>,
+    pub(super) dispatcher_id: Option<String>,
     pub(super) collaboration_id: Option<i64>,
     pub(super) collaboration_task_id: Option<i64>,
 }
@@ -397,9 +399,9 @@ mod tests {
         assert_eq!(reply.assignments.len(), 1);
         assert!(
             Reply::parse(
-                "```agentgroup-tasks\n[{\"recipient\":\"programmer\",\"task\":\"修改代码\"}]\n```"
+                "```agentgroup-tasks\n[{\"recipient\":\"artist\",\"task\":\"绘制图标\"}]\n```"
                     .into(),
-                "tester",
+                "artist",
                 &[]
             )
             .is_err()
@@ -481,9 +483,26 @@ mod tests {
     }
 
     #[test]
+    fn inline_handoffs_keep_each_members_task_separate() {
+        let text = "布局已确定，请 @程序 设计 调整配色，再请 @程序 实现网页。";
+        let reply = Reply::parse(text.into(), "planner", &dispatch_members()).unwrap();
+        assert_eq!(reply.text, text);
+        assert_eq!(reply.assignments.len(), 2);
+        assert_eq!(reply.assignments[0].recipient, "designer");
+        assert_eq!(reply.assignments[0].task, "调整配色");
+        assert_eq!(reply.assignments[1].recipient, "programmer");
+        assert_eq!(reply.assignments[1].task, "实现网页。");
+    }
+
+    #[test]
     fn ordinary_mentions_and_code_examples_do_not_dispatch() {
         for text in [
-            "请 @程序 处理网页。",
+            "请 @程序员 实现网页。",
+            "已请 @程序 处理网页。",
+            "无需请 @程序 处理网页。",
+            "示例：请 @程序 处理网页。",
+            "`请 @程序 处理网页。`",
+            "> 请 @程序 处理网页。",
             "Bot 包括 @程序 和 @测试。",
             "@程序",
             "@程序员 实现网页",
@@ -530,7 +549,7 @@ mod tests {
         assert_eq!(reply.assignments.len(), 1);
         assert_eq!(reply.assignments[0].task, "执行测试");
         assert!(reply.text.contains("重复派发"));
-        assert!(Reply::parse("@程序 修改实现".into(), "tester", &dispatch_members()).is_err());
+        assert!(Reply::parse("@美术 绘制图标".into(), "tester", &dispatch_members()).is_ok());
         assert!(Reply::parse("@程序 修改实现".into(), "programmer", &dispatch_members()).is_err());
         assert!(Reply::parse(" \n ".into(), "planner", &dispatch_members()).is_err());
         assert!(Reply::parse("@群助手AI 生成群名".into(), "planner", &dispatch_members()).is_err());
@@ -547,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_bots_dispatch_once_per_request_within_their_group() {
+    fn custom_bots_can_return_work_within_their_group() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path()).unwrap();
         database
@@ -567,11 +586,12 @@ mod tests {
                 )?;
                 let git = claim(tx, &HashMap::new())?.unwrap();
                 assert!(git.prompt.contains("@构建与发布（DevOps）：构建与发布"));
-                for name in ["Git助手", "测试", "群助手AI", "群外成员"] {
+                assert!(git.prompt.contains("@测试："));
+                for name in ["Git助手", "群助手AI", "群外成员"] {
                     assert!(!git.prompt.contains(&format!("@{name}：")));
                 }
                 let reply = Reply::parse(
-                    "标签已推送\n@Git助手 重新推送\n@测试 验收\n@群助手AI 重命名\n@构建与发布（DevOps） 跟进发布\n@构建与发布（DevOps） 再次发布".into(),
+                    "标签已推送\n@Git助手 重新推送\n@群助手AI 重命名\n@构建与发布（DevOps） 跟进发布\n@构建与发布（DevOps） 再次发布".into(),
                     &git.agent_id,
                     &git.members,
                 )?;
@@ -588,12 +608,18 @@ mod tests {
                 assert_eq!(devops.agent_id, "devops");
                 assert!(devops.prompt.contains("Git助手交办给你的任务：跟进发布"));
                 let reply = Reply::parse(
-                    "已发布\n@Git助手 重新推送".into(),
+                    "缺少标签，请 @Git助手 重新推送".into(),
                     &devops.agent_id,
                     &devops.members,
                 )?;
                 assert_eq!(reply.assignments.len(), 1);
                 save_reply(&reply, tx, &devops, None, None)?;
+                assert_eq!(group_messages(tx)?.last().unwrap().1, "缺少标签，请 @Git助手 重新推送");
+                let git = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(git.agent_id, "git");
+                assert!(git.prompt.contains("交办给你的任务：重新推送"));
+                let reply = Reply::parse("已推送".into(), &git.agent_id, &git.members)?;
+                save_reply(&reply, tx, &git, None, None)?;
                 assert_eq!(
                     tx.query_row("SELECT count(*) FROM reply_jobs", [], |row| {
                         row.get::<_, i64>(0)
@@ -756,10 +782,10 @@ mod tests {
                 let job = claim(tx, &HashMap::new())?.unwrap();
                 assert_eq!(job.agent_id, "planner");
                 assert!(job.prompt.contains("@美术："));
-                assert!(job.prompt.contains("直接使用 @Bot名称"));
+                assert!(job.prompt.contains("正文无需 @"));
                 assert!(job.prompt.contains("本轮已安排："));
                 assert!(!job.prompt.contains("已有任务："));
-                assert!(!job.prompt.contains("```agentgroup-tasks"));
+                assert!(job.prompt.contains("```agentgroup-tasks"));
                 let reply = Reply::parse(
                     "已整理需求\n@美术 制作图标\n@程序 实现网页\n@测试 验收网页".into(),
                     &job.agent_id,
@@ -978,6 +1004,344 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
+    const REPAIR_REPORT: &str = "@程序 主需求验收通过，另有两处异步提示问题需要修复。\n\n- 文件切换正常。\n- **待修复** 快速切换后出现上个文件的错误提示。\n\n测试文件已更新。";
+
+    #[test]
+    fn tester_handoff_ignores_status_updates_and_examples() {
+        for text in [
+            "@程序 验收通过。",
+            "@程序 问题已修复。\n复测通过。",
+            "@程序 不需要修复。\n测试已通过。",
+            "@程序 修复后验收通过。",
+            "程序已收到反馈，感谢 @程序 处理切换问题。",
+            "```text\n@程序 请修复切换问题\n```",
+            "    @程序 请修复切换问题\n示例",
+        ] {
+            let reply = Reply::parse(text.into(), "tester", &dispatch_members()).unwrap();
+            assert!(reply.assignments.is_empty(), "{text}");
+            assert_eq!(reply.text, text);
+        }
+    }
+
+    #[test]
+    fn withheld_release_does_not_queue_git_or_devops() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@测试 验收后再安排提交和发布")?;
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            let text = "验收未通过，暂不交给 @Git助手 提交并推送。\n请勿交给 @DevOps 发布正式版。";
+            let reply = Reply::parse(text.into(), &tester.agent_id, &tester.members)?;
+            save_reply(&reply, tx, &tester, None, None)?;
+            assert_eq!(group_messages(tx)?.last().unwrap().1, text);
+            let mut queued = tx.prepare("SELECT agent_id, task FROM reply_jobs ORDER BY id")?;
+            let jobs = queued
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(jobs.is_empty(), "否定交接不应创建任务：{jobs:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn collaboration_worker_does_not_delegate_a_withheld_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@测试 验收通过后再由 @DevOps 发布")?;
+            let coordinator = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &coordinator,
+                "```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"bot\":\"测试\",\"task\":\"执行验收\"}]}\n```",
+            )?
+            .unwrap();
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            finish_collab_job(tx, &tester, "验收失败，请勿交给 @DevOps 发布正式版。")?.unwrap();
+            let next = claim(tx, &HashMap::new())?.map(|job| job.agent_id);
+            assert_eq!(next, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn withheld_release_still_allows_tester_to_request_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@测试 复验派发逻辑")?;
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            let text = "复测未通过，暂不交给 @Git助手 提交，请 @程序 修复误派发。\n@DevOps 请勿发布。";
+            let reply = Reply::parse(text.into(), &tester.agent_id, &tester.members)?;
+            assert_eq!(reply.assignments.len(), 1);
+            assert_eq!(reply.assignments[0].task, "修复误派发。");
+            save_reply(&reply, tx, &tester, None, None)?;
+            assert_eq!(group_messages(tx)?.last().unwrap().1, text);
+            let fix = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(fix.agent_id, "programmer");
+            assert!(fix.prompt.contains("修复误派发"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn coordinator_fallback_excludes_withheld_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@测试 @Git助手 @DevOps 验收通过后提交并发布")?;
+            let coordinator = claim(tx, &HashMap::new())?.unwrap();
+            let text = "暂不交给 @Git助手 提交。请勿交给 @DevOps 发布。";
+            finish_collab_job(tx, &coordinator, text)?.unwrap();
+            assert_eq!(group_messages(tx)?.last().unwrap().1, text);
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn withheld_release_blocks_an_already_planned_dependent_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@测试 @程序 @DevOps 验收通过后发布")?;
+            let coordinator = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &coordinator,
+                "```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"测试\",\"task\":\"验收\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"发布\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?.unwrap();
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &tester, "验收未通过，暂不交给 @DevOps 发布。")?.unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            crate::database::send_message(tx, "group", "继续复验")?;
+            let retest = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retest.agent_id, "tester");
+            finish_collab_job(tx, &retest, "请勿交给 @DevOps 发布，请 @程序 修复误派发。")?.unwrap();
+            let fix = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(fix.agent_id, "programmer");
+            finish_collab_job(tx, &fix, "问题已修复。")?.unwrap();
+            let retest = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retest.agent_id, "tester");
+            finish_collab_job(tx, &retest, "验收通过。")?.unwrap();
+            assert_eq!(claim(tx, &HashMap::new())?.unwrap().agent_id, "devops");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn tester_handoff_continues_until_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@程序 修改文件切换")?;
+            let programmer = claim(tx, &HashMap::new())?.unwrap();
+            let initial = Reply::parse("@测试 验证文件切换".into(), &programmer.agent_id, &programmer.members)?;
+            save_reply(&initial, tx, &programmer, None, None)?;
+            for _ in 0..6 {
+                let tester = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(tester.agent_id, "tester");
+                let reply = Reply::parse(
+                    "切换后出现上个文件的错误提示。\n@程序 请修复提示".into(),
+                    &tester.agent_id,
+                    &tester.members,
+                )?;
+                save_reply(&reply, tx, &tester, None, None)?;
+                let fix = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(fix.agent_id, "programmer");
+                assert!(fix.prompt.contains("切换后出现上个文件的错误提示"));
+                assert!(!fix.prompt.contains("本轮已安排：测试"));
+                let reply = Reply::parse("@测试 复测".into(), &fix.agent_id, &fix.members)?;
+                save_reply(&reply, tx, &fix, None, None)?;
+            }
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            let reply = Reply::parse("验收通过。".into(), &tester.agent_id, &tester.members)?;
+            save_reply(&reply, tx, &tester, None, None)?;
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn tester_handoff_requeues_programmer_with_full_report_and_allows_retest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@程序 修改文件切换")?;
+            let programmer = claim(tx, &HashMap::new())?.unwrap();
+            let submit = |job: &Job, text: &str| -> DbResult<()> {
+                let reply = Reply::parse(text.into(), &job.agent_id, &job.members)?;
+                save_reply(&reply, tx, job, None, None)?;
+                Ok(())
+            };
+            submit(&programmer, "已实现。\n@测试 验收文件切换")?;
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            submit(&tester, REPAIR_REPORT)?;
+            let fix = claim(tx, &HashMap::new())?.expect("测试反馈应触发程序返工");
+            assert_eq!(fix.agent_id, "programmer");
+            assert_eq!(fix.request_id, programmer.request_id);
+            assert!(fix.prompt.contains("测试交办给你的任务：主需求验收通过"));
+            assert!(fix.prompt.contains("快速切换后出现上个文件的错误提示"));
+            assert_eq!(group_messages(tx)?.last().unwrap().1, REPAIR_REPORT);
+            submit(&fix, "已修复。\n@测试 复测文件切换")?;
+            let retest = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retest.agent_id, "tester");
+            assert!(retest.prompt.contains("程序交办给你的任务：复测文件切换"));
+            submit(&retest, "@程序 验收通过，无需修复。")?;
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn structured_tasks_use_member_names_without_mentions_and_override_prose() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "整理版本并核对标签")?;
+            for (expected, output) in [
+                ("programmer", "版本已整理。\n```agentgroup-tasks\n[{\"recipient\":\"Git助手\",\"task\":\"核对标签\"}]\n```"),
+                ("git", "请 @测试 验证。\n```agentgroup-tasks\n[{\"recipient\":\"程序\",\"task\":\"更正版本号\"}]\n```"),
+                ("programmer", "版本号已更正。\n```agentgroup-tasks\n[{\"recipient\":\"Git助手\",\"task\":\"复核标签\"}]\n```"),
+                ("git", "标签与版本一致。"),
+            ] {
+                let job = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(job.agent_id, expected);
+                let reply = Reply::parse(output.into(), &job.agent_id, &job.members)?;
+                save_reply(&reply, tx, &job, None, None)?;
+            }
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert!(!group_messages(tx)?.iter().any(|(_, text)| text.contains("agentgroup-tasks")));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_delegation_can_revisit_a_completed_participant_without_resuming_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 检查构建并记录结果")?;
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &git, "提交已创建。\n@DevOps 验证构建")?.unwrap();
+            for round in 1..=4 {
+                let build = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(build.agent_id, "devops");
+                finish_collab_job(tx, &build, "构建完成。\n```agentgroup-collab\n{\"action\":\"delegate\",\"delegate\":[{\"bot\":\"Git助手\",\"task\":\"记录构建结果\"}]}\n```")?.unwrap();
+                let record = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(record.agent_id, "git");
+                assert!(record.prompt.contains("记录构建结果"));
+                let output = if round == 4 {
+                    "已记录。"
+                } else {
+                    "已记录。\n```agentgroup-collab\n{\"action\":\"delegate\",\"delegate\":[{\"bot\":\"DevOps\",\"task\":\"验证下一个版本\"}]}\n```"
+                };
+                finish_collab_job(tx, &record, output)?.unwrap();
+            }
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn custom_collaboration_returns_to_requester_after_inline_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "请 @Git助手 和 @DevOps 检查构建")?;
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &git, "标签已创建，请 @DevOps 验证构建。")?.unwrap();
+            let build = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(build.agent_id, "devops");
+            assert!(build.prompt.contains("验证构建。"));
+            finish_collab_job(tx, &build, "构建失败，麻烦 @Git助手 补充标签。\n缺少 v2。")?.unwrap();
+            let fix = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(fix.agent_id, "git");
+            assert!(fix.prompt.contains("补充标签。\n缺少 v2。"));
+            finish_collab_job(tx, &fix, "已补充标签。")?.unwrap();
+            let check = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(check.agent_id, "devops");
+            finish_collab_job(tx, &check, "构建通过。")?.unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn collaboration_worker_queues_unassigned_participant_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@程序 @测试 修改并验收文件切换")?;
+            let coordinator = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &coordinator,
+                "```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"bot\":\"程序\",\"task\":\"修改文件切换\"}]}\n```",
+            )?
+            .unwrap();
+            let programmer = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &programmer, "@测试 请验收文件切换\n\n- 验证错误提示")?.unwrap();
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(tester.agent_id, "tester");
+            assert!(tester.prompt.contains("请验收文件切换\n\n- 验证错误提示"));
+            finish_collab_job(tx, &tester, "验收通过。")?.unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn collaboration_tester_handoff_repairs_before_resuming_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@程序 @测试 修改并验收文件切换")?;
+            let programmer = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &programmer, "已实现。\n@测试 验收文件切换")?.unwrap();
+            let tester = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(tx, &tester, REPAIR_REPORT)?.unwrap();
+            let fix = claim(tx, &HashMap::new())?.expect("协作中应先修复再验收");
+            assert_eq!(fix.agent_id, "programmer");
+            assert!(fix.prompt.contains("快速切换后出现上个文件的错误提示"));
+            finish_collab_job(tx, &fix, "已修复。")?.unwrap();
+            let retest = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retest.agent_id, "tester");
+            finish_collab_job(tx, &retest, "验收通过。")?.unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn collaboration_reply_stores_compressed_terminal_snapshot_blob() {
         let dir = tempfile::tempdir().unwrap();
@@ -1143,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario3_four_bots_out_of_order_with_rework_loop_and_retry_limit() {
+    fn scenario3_four_bots_out_of_order_with_repeated_rework() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         db.transaction(|tx| {
@@ -1213,7 +1577,7 @@ mod tests {
                 "已修改。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"程序\",\"task\":\"修复支付\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"测试\",\"task\":\"验证支付\",\"depends_on\":[\"T1\"]}]}\n```",
             )?
             .unwrap();
-            for round in 0..=collaboration::MAX_REWORK_ROUNDS {
+            for round in 1..=6 {
                 let test_job = claim(tx, &HashMap::new())?.unwrap();
                 assert_eq!(test_job.agent_id, "tester");
                 finish_collab_job(
@@ -1224,20 +1588,21 @@ mod tests {
                     ),
                 )?
                 .unwrap();
-                if round < collaboration::MAX_REWORK_ROUNDS {
-                    let fix = claim(tx, &HashMap::new())?.unwrap();
-                    assert_eq!(fix.agent_id, "programmer");
-                    finish_collab_job(tx, &fix, "已尝试修复")?.unwrap();
-                }
+                let fix = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(fix.agent_id, "programmer");
+                finish_collab_job(tx, &fix, "已尝试修复")?.unwrap();
             }
+            let retest = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retest.agent_id, "tester");
+            finish_collab_job(tx, &retest, "支付验证通过。")?.unwrap();
             assert!(claim(tx, &HashMap::new())?.is_none());
             let (status, count): (String, i64) = tx.query_row(
                 "SELECT status, rework_count FROM collaborations ORDER BY id DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(status, "failed");
-            assert_eq!(count, collaboration::MAX_REWORK_ROUNDS);
+            assert_eq!(status, "completed");
+            assert_eq!(count, 6);
             Ok(())
         })
         .unwrap();
