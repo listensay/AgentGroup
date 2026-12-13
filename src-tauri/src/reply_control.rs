@@ -189,7 +189,7 @@ pub(crate) fn serve(directory: Option<&Path>) -> DbResult<()> {
             Some("tools/list") if directory.is_none() => json!({"tools":[]}),
             Some("tools/list") => json!({"tools":[{
                 "name":"finish_reply",
-                "description":"Submit this AgentGroup task's complete reply, including any agentgroup-tasks block. Call once after all work has ended. Use failed for errors or incomplete work. The session ends when the CLI confirms all execution has stopped.",
+                "description":"Submit this AgentGroup task's complete reply, including any agentgroup-collab or agentgroup-tasks block. Call once after all work has ended. Use failed for errors or incomplete work. The session ends when the CLI confirms all execution has stopped.",
                 "inputSchema":{"type":"object","properties":{"status":{"type":"string","enum":["success","failed"]},"text":{"type":"string"},"error":{"type":"string"}},"required":["status","text"],"additionalProperties":false}
             }]}),
             Some("tools/call") => match directory {

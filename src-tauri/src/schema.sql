@@ -46,6 +46,39 @@ CREATE TABLE reply_terminals (
     message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
     snapshot TEXT NOT NULL
 );
+CREATE TABLE collaborations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    anchor_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    coordinator_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+    participants TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'planning' CHECK (status IN ('planning', 'active', 'completed', 'failed', 'cancelled')),
+    rework_count INTEGER NOT NULL DEFAULT 0,
+    continuation_note TEXT,
+    updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+CREATE INDEX collaborations_in_group ON collaborations(group_id, status);
+CREATE TABLE collaboration_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    collaboration_id INTEGER NOT NULL REFERENCES collaborations(id) ON DELETE CASCADE,
+    task_key TEXT NOT NULL,
+    agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+    agent_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    depends_on TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'queued', 'running', 'completed', 'failed', 'skipped', 'cancelled')),
+    result_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    result_summary TEXT,
+    error TEXT,
+    last_error TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT REFERENCES agents(id) ON DELETE SET NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (collaboration_id, task_key)
+);
+CREATE INDEX tasks_in_collaboration ON collaboration_tasks(collaboration_id, status, position);
 CREATE TABLE reply_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_id TEXT NOT NULL,
@@ -55,6 +88,8 @@ CREATE TABLE reply_jobs (
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'failed')),
     error TEXT,
     session_id TEXT,
+    collaboration_id INTEGER REFERENCES collaborations(id) ON DELETE CASCADE,
+    collaboration_task_id INTEGER REFERENCES collaboration_tasks(id) ON DELETE CASCADE,
     FOREIGN KEY (group_id, agent_id) REFERENCES group_members(group_id, agent_id) ON DELETE CASCADE,
     UNIQUE (message_id, agent_id)
 );
@@ -73,4 +108,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

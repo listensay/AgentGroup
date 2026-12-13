@@ -46,3 +46,29 @@ test("independent requests keep their own jobs and stored message chronology", (
 test("missing source messages keep pending jobs visible at the end", () => {
   assert.deepEqual(names(conversationEntries([message("request")], [job(4, "tester", "unavailable")])), ["request", "tester"]);
 });
+
+test("multi-bot collaboration rework and continuation messages keep chronological order", () => {
+  // Scenario 3: rework loop appends programmer fix and tester re-verify under the original request.
+  const reworkMessages = [
+    message("req1"),
+    message("prog-1", "req1", 10),
+    message("tester-fail", "req1", 11),
+    message("prog-fix", "req1", 12),
+  ];
+  assert.deepEqual(
+    names(conversationEntries(reworkMessages, [job(13, "tester", "req1", "running")])),
+    ["req1", "prog-1", "tester-fail", "prog-fix", "tester"],
+  );
+
+  // Scenario 6: continuation message anchors resumed DevOps job beneath the new user message.
+  const resumedMessages = [
+    message("req1"),
+    message("git-done", "req1", 20),
+    message("devops-fail", "req1", 21),
+    message("req2-continue"),
+  ];
+  assert.deepEqual(
+    names(conversationEntries(resumedMessages, [job(22, "devops", "req2-continue", "running")])),
+    ["req1", "git-done", "devops-fail", "req2-continue", "devops"],
+  );
+});

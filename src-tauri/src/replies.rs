@@ -12,6 +12,7 @@ use tokio::{
 
 use crate::{
     codex_rollout::Rollout,
+    collaboration,
     database::{Agent, Database, DbResult},
     database::{group_members, mentions},
     environment::{cli_environment, default_model},
@@ -50,6 +51,8 @@ struct Job {
     members: Vec<(String, String)>,
     prompt: String,
     session_id: Option<String>,
+    collaboration_id: Option<i64>,
+    collaboration_task_id: Option<i64>,
 }
 
 struct ExecutionOutput {
@@ -62,6 +65,9 @@ fn stop_job_chain(tx: &Transaction, job: &Job, error: &str) -> DbResult<()> {
         "UPDATE reply_jobs SET status='failed',error=? WHERE id=?",
         (error, job.id),
     )?;
+    if let Some(collaboration_id) = job.collaboration_id {
+        collaboration::fail_job(tx, collaboration_id, job.collaboration_task_id, error)?;
+    }
     tx.execute(
         "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
          WHERE status='queued' AND id<>? AND EXISTS (
@@ -144,7 +150,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn strip_dispatch_lines(text: &str, members: &[(String, String)]) -> String {
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = collaboration::strip_collab_block(&text.replace("\r\n", "\n"));
     if let Some((body, _)) = normalized.rsplit_once("```agentgroup-tasks\n") {
         return body.trim().to_owned();
     }
@@ -180,7 +186,8 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
 
         let (mut job, turn, request, task, source_message_id, dispatcher_name) = tx.query_row(
             "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
-                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar
+                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
+                    j.collaboration_id, j.collaboration_task_id
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
@@ -215,7 +222,17 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
                         .expect("writing to String cannot fail");
                 }
                 let job = Job {
-                    id, group_id, path, agent_id, request_id: row.get(1)?, agent, members: Vec::new(), prompt, session_id,
+                    id,
+                    group_id,
+                    path,
+                    agent_id,
+                    request_id: row.get(1)?,
+                    agent,
+                    members: Vec::new(),
+                    prompt,
+                    session_id,
+                    collaboration_id: row.get(15)?,
+                    collaboration_task_id: row.get(16)?,
                 };
                 Ok((
                     job,
@@ -239,6 +256,61 @@ fn claim(tx: &Transaction, active: &HashMap<Id, Arc<Job>>) -> DbResult<Option<Jo
                 let boundary = roles::role(&member_id).map_or(specialty.as_str(), |role| role.boundary);
                 writeln!(targets, "@{name}：{boundary}")?;
             }
+        }
+        if let Some(collaboration_id) = job.collaboration_id {
+            let collab_ctx = collaboration::load_context(
+                tx,
+                collaboration_id,
+                job.collaboration_task_id,
+                &job.agent_id,
+            )?;
+            let prior_lines = if job.collaboration_task_id.is_none() {
+                let mut prior_query = tx.prepare(
+                    "SELECT coalesce(m.author_name,'用户'), m.author_id IS NOT NULL, m.text FROM messages m
+                     LEFT JOIN messages original ON original.id=m.reply_to
+                     WHERE m.group_id=? AND coalesce(original.rowid,m.rowid)<?
+                     ORDER BY m.rowid DESC LIMIT ?",
+                )?;
+                let prior_messages: Vec<(String, bool, String)> = prior_query
+                    .query_map(params![job.group_id, turn, PRIOR_HISTORY_LIMIT], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let mut lines = Vec::new();
+                for (author, is_agent, text) in prior_messages.into_iter().rev() {
+                    let cleaned = if is_agent {
+                        strip_dispatch_lines(&text, &job.members)
+                    } else {
+                        text.trim().to_owned()
+                    };
+                    if !cleaned.is_empty() {
+                        lines.push(format!(
+                            "{author}：{}",
+                            truncate_chars(&cleaned, PRIOR_MESSAGE_MAX_CHARS)
+                        ));
+                    }
+                }
+                lines
+            } else {
+                Vec::new()
+            };
+            let handoff_lines = collaboration::collect_handoff_lines(
+                tx,
+                &collab_ctx,
+                &job.members,
+                strip_dispatch_lines,
+                DISPATCHER_HANDOFF_MAX_CHARS,
+            )?;
+            job.prompt.push_str(&collaboration::build_prompt_section(
+                &collab_ctx,
+                &prior_lines,
+                &handoff_lines,
+            ));
+            if let Some(task_id) = job.collaboration_task_id {
+                collaboration::mark_task_running(tx, task_id)?;
+            }
+            tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
+            return Ok(Some(job));
         }
         let task = task
             .map(|value| value.trim().to_owned())
@@ -455,6 +527,8 @@ pub(crate) async fn generate_group_name(
         members: Vec::new(),
         prompt,
         session_id: None,
+        collaboration_id: None,
+        collaboration_task_id: None,
     };
     Ok(execute(app, &job).await?.text)
 }
@@ -536,7 +610,7 @@ async fn execute(
             "claude" => { command.arg(&job.prompt); }
             "agy" => {
                 command.arg("--prompt-interactive").arg(format!(
-                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复与需要派发的 @Bot任务。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
+                    "{}\n工作结束后必须调用 agentgroup_reply.finish_reply，以 text 提交完整最终回复（含 agentgroup-collab 协作决策块或需要派发的 @Bot任务）。仅在任务完成时使用 success，执行失败或未完成时使用 failed。提交后本次会话结束。",
                     job.prompt
                 ));
             }
@@ -809,6 +883,56 @@ impl Reply {
 async fn handle_job(app: AppHandle, job: Arc<Job>) {
     let db = app.state::<Database>();
     emit_progress(&app, &job, "已开始执行");
+    if let Some(collaboration_id) = job.collaboration_id {
+        let result = execute(&app, &job).await.map_err(|error| error.to_string());
+        let terminal = if result.is_ok() {
+            app.state::<Terminals>().finished_snapshot(job.id).await
+        } else {
+            None
+        };
+        loop {
+            let saved = db.transaction(|tx| {
+                if !running(tx, job.id)? {
+                    return Ok(());
+                }
+                match &result {
+                    Ok(output) => {
+                        let ctx = collaboration::JobContext {
+                            job_id: job.id,
+                            group_id: &job.group_id,
+                            agent_id: &job.agent_id,
+                            agent: &job.agent,
+                            collaboration_id,
+                            collaboration_task_id: job.collaboration_task_id,
+                        };
+                        if let Err(error) = collaboration::handle_output(
+                            tx,
+                            &ctx,
+                            output.text.clone(),
+                            output.model.as_deref(),
+                            terminal.as_ref(),
+                        )? {
+                            stop_job_chain(tx, &job, &error)?;
+                        }
+                    }
+                    Err(error) => {
+                        stop_job_chain(tx, &job, error)?;
+                    }
+                }
+                Ok(())
+            });
+            match saved {
+                Ok(()) => break,
+                Err(error) => {
+                    eprintln!("保存协作执行结果失败：{error}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+        let _ = app.emit("workspace-changed", ());
+        return;
+    }
+
     let result = execute(&app, &job)
         .await
         .map_err(|error| error.to_string())
@@ -1387,5 +1511,508 @@ mod tests {
         assert!(job.prompt.contains("策划：第一版包含记账表单与月度汇总。"));
         assert!(!job.prompt.contains("@程序 实现第一版"));
         assert!(job.prompt.contains("用户需求：把导出 CSV 的表头改成中文"));
+    }
+
+    fn setup_collab_group(tx: &Transaction<'_>, dir: &std::path::Path) -> DbResult<()> {
+        tx.execute(
+            "INSERT INTO projects(id,name,path) VALUES ('project','Project',?)",
+            [dir.to_str().unwrap()],
+        )?;
+        tx.execute_batch(
+            "INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','研发发布群');
+             INSERT INTO agents(id,name,role,cli) VALUES
+                 ('git','Git助手','版本控制、代码提交、分支管理','codex'),
+                 ('devops','DevOps','构建、部署、版本发布','codex');
+             INSERT INTO group_members(group_id,agent_id,position) VALUES
+                 ('group','programmer',0),
+                 ('group','tester',1),
+                 ('group','git',2),
+                 ('group','devops',3);",
+        )?;
+        Ok(())
+    }
+
+    fn finish_collab_job(tx: &Transaction<'_>, job: &Job, output: &str) -> DbResult<Result<(), String>> {
+        let ctx = collaboration::JobContext {
+            job_id: job.id,
+            group_id: &job.group_id,
+            agent_id: &job.agent_id,
+            agent: &job.agent,
+            collaboration_id: job.collaboration_id.expect("collaboration job"),
+            collaboration_task_id: job.collaboration_task_id,
+        };
+        collaboration::handle_output(tx, &ctx, output.to_owned(), None, None)
+    }
+
+    fn group_messages(tx: &Transaction<'_>) -> DbResult<Vec<(Option<String>, String)>> {
+        Ok(tx
+            .prepare("SELECT author_name, text FROM messages WHERE group_id='group' ORDER BY rowid")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[test]
+    fn scenario1_out_of_order_devops_first_plans_silently_then_resumes_with_git_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@DevOps @Git助手 进行提交git与发版")?;
+
+            // 1) DevOps wakes first as temporary coordinator.
+            let devops_plan = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops_plan.agent_id, "devops");
+            assert!(devops_plan.collaboration_id.is_some());
+            assert!(devops_plan.collaboration_task_id.is_none());
+            assert!(devops_plan.prompt.contains("DevOps（你）：构建、部署、版本发布"));
+            assert!(devops_plan.prompt.contains("Git助手：版本控制、代码提交、分支管理"));
+            assert!(devops_plan.prompt.contains("临时协调者"));
+
+            // DevOps submits shorthand claim+delegate+wait_for decision (from spec).
+            finish_collab_job(
+                tx,
+                &devops_plan,
+                "```agentgroup-collab\n{\"claim\":\"构建并发布新版本\",\"delegate\":[{\"bot\":\"Git助手\",\"task\":\"检查变更并提交代码\"}],\"wait_for\":[\"Git助手\"]}\n```",
+            )?
+            .unwrap();
+
+            // Coordinator planning turn must stay silent in chat.
+            assert_eq!(group_messages(tx)?.len(), 1);
+
+            // 2) Git助手 wakes next for T1.
+            let git_job = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(git_job.agent_id, "git");
+            assert!(git_job.collaboration_task_id.is_some());
+            assert!(git_job.prompt.contains("你当前负责的任务：[T1] 检查变更并提交代码"));
+            assert!(git_job.prompt.contains("DevOps"));
+            finish_collab_job(tx, &git_job, "代码已提交并推送至 main 分支，提交版本为 a3f82cd。")?
+                .unwrap();
+
+            // 3) DevOps automatically wakes for T2 with Git助手's result injected.
+            let devops_exec = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops_exec.agent_id, "devops");
+            assert!(devops_exec.prompt.contains("a3f82cd"));
+            assert!(devops_exec.prompt.contains("你当前负责的任务：[T2] 构建并发布新版本"));
+            finish_collab_job(tx, &devops_exec, "v0.2.5 已构建并发布，发布版本对应提交 a3f82cd。")?
+                .unwrap();
+
+            // No further jobs; collaboration completed; chat has only User + Git助手 + DevOps.
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations", [], |r| r.get::<_, String>(0))?,
+                "completed"
+            );
+            assert_eq!(
+                group_messages(tx)?,
+                vec![
+                    (None, "@DevOps @Git助手 进行提交git与发版".into()),
+                    (Some("Git助手".into()), "代码已提交并推送至 main 分支，提交版本为 a3f82cd。".into()),
+                    (Some("DevOps".into()), "v0.2.5 已构建并发布，发布版本对应提交 a3f82cd。".into()),
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scenario2_git_first_executes_immediately_in_two_total_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 进行提交git与发版")?;
+
+            // Call 1: Git助手 plans AND completes T1 in the same turn.
+            let git_job = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(git_job.agent_id, "git");
+            finish_collab_job(
+                tx,
+                &git_job,
+                "代码已提交并推送至 main 分支，提交版本为 a3f82cd。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"检查变更并提交代码\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"构建并发布新版本\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?
+            .unwrap();
+
+            // Call 2: DevOps immediately wakes for T2 with Git助手's result.
+            let devops_job = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops_job.agent_id, "devops");
+            assert!(devops_job.prompt.contains("a3f82cd"));
+            finish_collab_job(tx, &devops_job, "v0.2.5 已构建并发布。")?.unwrap();
+
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(
+                group_messages(tx)?,
+                vec![
+                    (None, "@Git助手 @DevOps 进行提交git与发版".into()),
+                    (Some("Git助手".into()), "代码已提交并推送至 main 分支，提交版本为 a3f82cd。".into()),
+                    (Some("DevOps".into()), "v0.2.5 已构建并发布。".into()),
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scenario3_four_bots_out_of_order_with_rework_loop_and_retry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(
+                tx,
+                "group",
+                "@DevOps @测试 @Git助手 @程序 修复登录失败的问题，测试通过后提交并发版。",
+            )?;
+
+            // Coordinator (DevOps) silently plans the 4-stage DAG across built-in & custom bots.
+            let coord = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(coord.agent_id, "devops");
+            finish_collab_job(
+                tx,
+                &coord,
+                "好的，已规划分工。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"程序\",\"task\":\"修复登录失败问题\",\"depends_on\":[]},{\"id\":\"T2\",\"bot\":\"测试\",\"task\":\"验证登录功能\",\"depends_on\":[\"T1\"]},{\"id\":\"T3\",\"bot\":\"Git助手\",\"task\":\"提交代码\",\"depends_on\":[\"T2\"]},{\"id\":\"T4\",\"bot\":\"DevOps\",\"task\":\"构建发布\",\"depends_on\":[\"T3\"]}]}\n```",
+            )?
+            .unwrap();
+            // Even though DevOps wrote prose, it has a pending self-task so planning remains silent.
+            assert_eq!(group_messages(tx)?.len(), 1);
+
+            // T1: 程序 fixes login.
+            let prog = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(prog.agent_id, "programmer");
+            finish_collab_job(tx, &prog, "已修复登录凭证过期后无法重新登录的问题。")?.unwrap();
+
+            // T2 (attempt 1): 测试 fails and triggers rework back to 程序 while T3/T4 stay waiting.
+            let test1 = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(test1.agent_id, "tester");
+            finish_collab_job(
+                tx,
+                &test1,
+                "凭证过期场景仍失败：401 未触发重新认证。\n```agentgroup-collab\n{\"action\":\"rework\",\"target\":\"程序\",\"task\":\"补充 401 重新认证处理\",\"resume_self\":true}\n```",
+            )?
+            .unwrap();
+
+            // R1: 程序 receives failure feedback and fixes again.
+            let prog_fix = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(prog_fix.agent_id, "programmer");
+            assert!(prog_fix.prompt.contains("401 未触发重新认证"));
+            assert!(prog_fix.prompt.contains("补充 401 重新认证处理"));
+            finish_collab_job(tx, &prog_fix, "已补充 401 异常处理并触发重新认证。")?.unwrap();
+
+            // T2 (attempt 2): 测试 automatically resumes and now passes.
+            let test2 = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(test2.agent_id, "tester");
+            assert!(test2.prompt.contains("已补充 401 异常处理并触发重新认证"));
+            finish_collab_job(tx, &test2, "登录、退出及凭证过期场景测试通过。")?.unwrap();
+
+            // T3: Git助手 unlocks after T2 passes.
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(git.agent_id, "git");
+            finish_collab_job(tx, &git, "已提交修复，提交版本为 b72c891。")?.unwrap();
+
+            // T4: DevOps unlocks after T3 completes.
+            let devops = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops.agent_id, "devops");
+            assert!(devops.prompt.contains("b72c891"));
+            finish_collab_job(tx, &devops, "v0.2.5 已发布。")?.unwrap();
+
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations", [], |r| r.get::<_, String>(0))?,
+                "completed"
+            );
+
+            // Rework limit protection: exceeding MAX_REWORK_ROUNDS stops the loop.
+            crate::database::send_message(tx, "group", "@程序 @测试 修复并验证支付")?;
+            let coord2 = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &coord2,
+                "已修改。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"程序\",\"task\":\"修复支付\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"测试\",\"task\":\"验证支付\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?
+            .unwrap();
+            for round in 0..=collaboration::MAX_REWORK_ROUNDS {
+                let t = claim(tx, &HashMap::new())?.unwrap();
+                assert_eq!(t.agent_id, "tester");
+                finish_collab_job(
+                    tx,
+                    &t,
+                    &format!("第 {round} 轮失败\n```agentgroup-collab\n{{\"action\":\"rework\",\"target\":\"程序\",\"task\":\"继续修\",\"resume_self\":true}}\n```"),
+                )?
+                .unwrap();
+                if round < collaboration::MAX_REWORK_ROUNDS {
+                    let fix = claim(tx, &HashMap::new())?.unwrap();
+                    assert_eq!(fix.agent_id, "programmer");
+                    finish_collab_job(tx, &fix, "已尝试修复")?.unwrap();
+                }
+            }
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            let (status, count): (String, i64) = tx.query_row(
+                "SELECT status, rework_count FROM collaborations ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(status, "failed");
+            assert_eq!(count, collaboration::MAX_REWORK_ROUNDS);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scenario4_unrelated_mentioned_bots_are_cancelled_or_exit_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(
+                tx,
+                "group",
+                "@程序 @测试 @Git助手 @DevOps 帮我分析一下为什么登录失败，暂时不要修改代码。",
+            )?;
+
+            // 4a: Coordinator completes analysis alone and omits the other 3 bots.
+            let prog = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(prog.agent_id, "programmer");
+            finish_collab_job(
+                tx,
+                &prog,
+                "登录失败由刷新凭证过期导致，当前异常处理未触发重新认证。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"程序\",\"task\":\"分析登录失败原因\",\"depends_on\":[],\"status\":\"done\"}]}\n```",
+            )?
+            .unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(group_messages(tx)?.len(), 2);
+
+            // 4b: Worker woken on fallback or explicit task can skip silently without posting.
+            crate::database::send_message(tx, "group", "@程序 @Git助手 只排查日志不提交")?;
+            let prog2 = claim(tx, &HashMap::new())?.unwrap();
+            // Coordinator forgets collab block -> fallback check queues Git助手.
+            finish_collab_job(tx, &prog2, "已排查日志，属于上游超时。")?.unwrap();
+            let git_check = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(git_check.agent_id, "git");
+            finish_collab_job(
+                tx,
+                &git_check,
+                "```agentgroup-collab\n{\"action\":\"skip\",\"reason\":\"无需提交代码\"}\n```",
+            )?
+            .unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            // Git助手 produced zero visible chat messages.
+            assert!(!group_messages(tx)?.iter().any(|(author, _)| author.as_deref() == Some("Git助手")));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scenario5_duplicate_claim_and_cyclic_plans_are_rejected_programmatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@DevOps @Git助手 提交代码并发布")?;
+            let coord = claim(tx, &HashMap::new())?.unwrap();
+
+            // Cyclic plan must be rejected.
+            let cyclic = finish_collab_job(
+                tx,
+                &coord,
+                "```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"提交\",\"depends_on\":[\"T2\"]},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"发布\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?;
+            assert!(cyclic.is_err());
+
+            // Valid plan succeeds; simulate DevOps attempting to steal T1 while T1 belongs to Git助手.
+            finish_collab_job(
+                tx,
+                &coord,
+                "```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"提交代码\",\"depends_on\":[]},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"构建发布\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?
+            .unwrap();
+            let collab_id = coord.collaboration_id.unwrap();
+            let claim_attempt = collaboration::claim_task(tx, collab_id, "T1", "devops")?;
+            assert_eq!(
+                claim_attempt,
+                collaboration::ClaimResult::RejectedAlreadyOwned {
+                    owner_id: "git".into(),
+                    owner_name: "Git助手".into(),
+                }
+            );
+
+            // Git助手 trying to duplicate-delegate to DevOps (who already owns T2) does not create T3.
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &git,
+                "已提交\n```agentgroup-collab\n{\"action\":\"delegate\",\"delegate\":[{\"bot\":\"DevOps\",\"task\":\"再次构建发布\"}]}\n```",
+            )?
+            .unwrap();
+            let tasks = collaboration::load_tasks(tx, collab_id)?;
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[1].agent_id.as_deref(), Some("devops"));
+            assert_eq!(tasks[1].status, "queued");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn scenario6_failed_release_resumes_only_failed_and_waiting_tasks_on_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 提交代码并发版。")?;
+
+            // T1 (Git提交) succeeds in turn 1; plan has T2 (版本构建) -> T3 (版本发布).
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &git,
+                "代码已提交并推送至 main 分支。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"Git 提交并推送\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"版本构建\",\"depends_on\":[\"T1\"]},{\"id\":\"T3\",\"bot\":\"DevOps\",\"task\":\"版本发布\",\"depends_on\":[\"T2\"]}]}\n```",
+            )?
+            .unwrap();
+
+            // T2 (版本构建) fails due to missing certificate.
+            let devops_build = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops_build.agent_id, "devops");
+            finish_collab_job(
+                tx,
+                &devops_build,
+                "构建失败，缺少签名证书，版本尚未发布。\n```agentgroup-collab\n{\"action\":\"fail\",\"reason\":\"缺少签名证书\"}\n```",
+            )?
+            .unwrap();
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations", [], |r| r.get::<_, String>(0))?,
+                "failed"
+            );
+
+            // User configures certificate and replies "证书已经配置好了，继续。".
+            crate::database::send_message(tx, "group", "证书已经配置好了，继续。")?;
+            let resumed_build = claim(tx, &HashMap::new())?.unwrap();
+            // Git助手 is NOT re-run; only DevOps's failed T2 resumes!
+            assert_eq!(resumed_build.agent_id, "devops");
+            assert!(resumed_build.prompt.contains("代码已提交并推送至 main 分支"));
+            assert!(resumed_build.prompt.contains("缺少签名证书"));
+            assert!(resumed_build.prompt.contains("证书已经配置好了，继续。"));
+            assert!(resumed_build.prompt.contains("请先验证前序已完成结果当前是否仍然有效"));
+            finish_collab_job(tx, &resumed_build, "签名构建完成。")?.unwrap();
+
+            // T3 (版本发布) automatically unlocks after T2 completes.
+            let release = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(release.agent_id, "devops");
+            assert!(release.prompt.contains("你当前负责的任务：[T3] 版本发布"));
+            finish_collab_job(tx, &release, "v0.2.5 已发布。")?.unwrap();
+
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations", [], |r| r.get::<_, String>(0))?,
+                "completed"
+            );
+            // Git助手 only ran once!
+            let git_replies: i64 = tx.query_row(
+                "SELECT count(*) FROM messages WHERE author_id='git'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(git_replies, 1);
+
+            // Also verify CLI crash + RetryJob / DismissJob + unrelated new message behavior.
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 再次发布")?;
+            let git2 = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &git2,
+                "已提交新版本\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"提交\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"构建\",\"depends_on\":[\"T1\"]},{\"id\":\"T3\",\"bot\":\"DevOps\",\"task\":\"发布\",\"depends_on\":[\"T2\"]}]}\n```",
+            )?
+            .unwrap();
+            let devops_crash = claim(tx, &HashMap::new())?.unwrap();
+            stop_job_chain(tx, &devops_crash, "构建命令退出码 1")?;
+
+            // RetryJob resumes T2 directly without re-running T1.
+            crate::database::apply_change(tx, crate::database::Change::RetryJob { id: devops_crash.id })?;
+            let retried = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(retried.agent_id, "devops");
+            stop_job_chain(tx, &retried, "仍然失败")?;
+
+            // DismissJob cancels T2 and downstream T3 cleanly.
+            crate::database::apply_change(tx, crate::database::Change::DismissJob { id: retried.id })?;
+            let collab2_id = retried.collaboration_id.unwrap();
+            let tasks = collaboration::load_tasks(tx, collab2_id)?;
+            assert_eq!(tasks[0].status, "completed");
+            assert_eq!(tasks[1].status, "cancelled");
+            assert_eq!(tasks[2].status, "cancelled");
+
+            // Unrelated new user message after a failed collaboration does not hijack into it.
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 发版三")?;
+            let git3 = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &git3,
+                "已提交\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"提交\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"发布\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?
+            .unwrap();
+            let devops3 = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &devops3,
+                "网络超时。\n```agentgroup-collab\n{\"action\":\"fail\",\"reason\":\"网络超时\"}\n```",
+            )?
+            .unwrap();
+            crate::database::send_message(tx, "group", "把首页标题改成产品中心")?;
+            let fresh = claim(tx, &HashMap::new())?.unwrap();
+            assert!(fresh.collaboration_id.is_none());
+            assert_eq!(fresh.agent_id, "programmer");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn interrupted_collaboration_recovers_on_reopen_and_resumes_from_failed_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let collab_id = db.transaction(|tx| {
+            setup_collab_group(tx, dir.path())?;
+            crate::database::send_message(tx, "group", "@Git助手 @DevOps 提交并发布")?;
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &git,
+                "已提交至 main。\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"Git助手\",\"task\":\"提交\",\"depends_on\":[],\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"DevOps\",\"task\":\"发布\",\"depends_on\":[\"T1\"]}]}\n```",
+            )?
+            .unwrap();
+            // Claim DevOps so both reply_job and collaboration_task are 'running' when app shuts down.
+            let devops = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops.agent_id, "devops");
+            Ok(devops.collaboration_id.unwrap())
+        }).unwrap();
+        drop(db);
+
+        // Reopen database -> running collaboration task and job recover as failed while T1 stays completed.
+        let reopened = Database::open(dir.path()).unwrap();
+        reopened.transaction(|tx| {
+            let tasks = collaboration::load_tasks(tx, collab_id)?;
+            assert_eq!(tasks[0].status, "completed");
+            assert_eq!(tasks[1].status, "failed");
+            assert_eq!(tasks[1].error.as_deref(), Some("上次执行已中断"));
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations WHERE id=?", [collab_id], |r| r.get::<_, String>(0))?,
+                "failed"
+            );
+
+            // User replies "继续" -> resumes only DevOps T2 without re-running Git助手 T1.
+            crate::database::send_message(tx, "group", "继续")?;
+            let resumed = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(resumed.agent_id, "devops");
+            assert!(resumed.prompt.contains("已提交至 main"));
+            assert!(resumed.prompt.contains("上次执行已中断"));
+            finish_collab_job(tx, &resumed, "发布完成。")?.unwrap();
+            assert_eq!(
+                tx.query_row("SELECT status FROM collaborations WHERE id=?", [collab_id], |r| r.get::<_, String>(0))?,
+                "completed"
+            );
+            Ok(())
+        }).unwrap();
     }
 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
+    collaboration,
     environment,
     group_naming,
     replies::{self, ReplyQueue},
@@ -30,7 +31,7 @@ impl Database {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let tx = conn.transaction()?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 7 {
+        if version > 8 {
             return Err("数据库版本高于应用版本".into());
         }
         if version == 0 {
@@ -79,12 +80,52 @@ impl Database {
             )?;
             roles::seed_assistant(&tx)?;
         }
-        if version < 7 {
+        if version > 0 && version < 7 {
             tx.execute_batch(
                 "UPDATE agents SET avatar=abs(random() % 100)+1 WHERE avatar IS NULL;
                  UPDATE messages SET author_avatar=(SELECT avatar FROM agents WHERE id=messages.author_id)
                  WHERE author_id IS NOT NULL AND author_avatar IS NULL;
                  PRAGMA user_version = 7;",
+            )?;
+        }
+        if version > 0 && version < 8 {
+            tx.execute_batch(
+                "CREATE TABLE collaborations (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+                     request_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+                     anchor_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                     coordinator_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+                     participants TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'planning' CHECK (status IN ('planning', 'active', 'completed', 'failed', 'cancelled')),
+                     rework_count INTEGER NOT NULL DEFAULT 0,
+                     continuation_note TEXT,
+                     updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                 );
+                 CREATE INDEX collaborations_in_group ON collaborations(group_id, status);
+                 CREATE TABLE collaboration_tasks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     collaboration_id INTEGER NOT NULL REFERENCES collaborations(id) ON DELETE CASCADE,
+                     task_key TEXT NOT NULL,
+                     agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+                     agent_name TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL,
+                     depends_on TEXT NOT NULL DEFAULT '[]',
+                     status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'queued', 'running', 'completed', 'failed', 'skipped', 'cancelled')),
+                     result_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                     result_summary TEXT,
+                     error TEXT,
+                     last_error TEXT,
+                     attempt INTEGER NOT NULL DEFAULT 0,
+                     created_by TEXT REFERENCES agents(id) ON DELETE SET NULL,
+                     position INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE (collaboration_id, task_key)
+                 );
+                 CREATE INDEX tasks_in_collaboration ON collaboration_tasks(collaboration_id, status, position);
+                 ALTER TABLE reply_jobs ADD COLUMN collaboration_id INTEGER REFERENCES collaborations(id) ON DELETE CASCADE;
+                 ALTER TABLE reply_jobs ADD COLUMN collaboration_task_id INTEGER REFERENCES collaboration_tasks(id) ON DELETE CASCADE;
+                 PRAGMA user_version = 8;",
             )?;
         }
         recover_interrupted_jobs(&tx)?;
@@ -152,6 +193,7 @@ fn recover_interrupted_jobs(tx: &Transaction<'_>) -> DbResult<()> {
         [],
     )?;
     replies::stop_blocked_jobs(tx)?;
+    collaboration::recover_interrupted(tx)?;
     Ok(())
 }
 
@@ -444,7 +486,7 @@ pub(crate) fn mentions<'a>(
     matches
 }
 
-fn send_message(tx: &Transaction, group_id: &str, text: &str) -> DbResult<()> {
+pub(crate) fn send_message(tx: &Transaction, group_id: &str, text: &str) -> DbResult<()> {
     let text = text.trim();
     let message_id: String = tx.query_row(
         "INSERT INTO messages(group_id,text) VALUES (?,?) RETURNING id",
@@ -456,22 +498,38 @@ fn send_message(tx: &Transaction, group_id: &str, text: &str) -> DbResult<()> {
         .filter(|(id, _)| id != "assistant")
         .collect();
     let targets = mentions(text, &members);
-    let default_recipient = members
-        .iter()
-        .find(|(id, _)| id == "planner")
-        .or_else(|| members.first())
-        .map(|(id, _)| id);
-    for (id, _) in &members {
-        let addressed = if targets.is_empty() {
-            default_recipient == Some(id)
-        } else {
-            targets.iter().any(|(_, target)| *target == id)
-        };
-        if addressed {
-            tx.execute(
-                "INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES (?,?,?)",
-                params![group_id, id, message_id],
-            )?;
+    let mut mentioned_ids = Vec::new();
+    for (_, target) in &targets {
+        if !mentioned_ids.iter().any(|id| id == target) {
+            mentioned_ids.push((*target).to_owned());
+        }
+    }
+    if mentioned_ids.len() >= 2 {
+        collaboration::create_collaboration(tx, group_id, &message_id, &mentioned_ids)?;
+    } else if !collaboration::try_resume_on_user_message(
+        tx,
+        group_id,
+        &message_id,
+        text,
+        &mentioned_ids,
+    )? {
+        let default_recipient = members
+            .iter()
+            .find(|(id, _)| id == "planner")
+            .or_else(|| members.first())
+            .map(|(id, _)| id);
+        for (id, _) in &members {
+            let addressed = if mentioned_ids.is_empty() {
+                default_recipient == Some(id)
+            } else {
+                mentioned_ids.iter().any(|target| target == id)
+            };
+            if addressed {
+                tx.execute(
+                    "INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES (?,?,?)",
+                    params![group_id, id, message_id],
+                )?;
+            }
         }
     }
     tx.execute("UPDATE chat_groups SET draft='' WHERE id=?", [group_id])?;
@@ -603,7 +661,7 @@ pub(crate) enum Change {
     },
 }
 
-fn apply_change(tx: &Transaction, change: Change) -> DbResult<()> {
+pub(crate) fn apply_change(tx: &Transaction, change: Change) -> DbResult<()> {
     match change {
         Change::SaveProject { id, name, path } => {
             let directory = Path::new(&path);
@@ -694,12 +752,23 @@ fn apply_change(tx: &Transaction, change: Change) -> DbResult<()> {
             changed(tx.execute("DELETE FROM agents WHERE id=?", [id])?)?;
         }
         Change::SendMessage { group_id, text } => send_message(tx, &group_id, &text)?,
-        Change::RetryJob { id } => changed(tx.execute(
-            "UPDATE reply_jobs SET status='queued',error=NULL WHERE id=? AND status='failed'", [id],
-        )?)?,
-        Change::DismissJob { id } => changed(tx.execute(
-            "DELETE FROM reply_jobs WHERE id=? AND status='failed'", [id],
-        )?)?,
+        Change::RetryJob { id } => {
+            changed(tx.execute(
+                "UPDATE reply_jobs SET status='queued',error=NULL WHERE id=? AND status='failed'",
+                [id],
+            )?)?;
+            collaboration::on_retry_job(tx, id)?;
+        }
+        Change::DismissJob { id } => {
+            let links = collaboration::job_collaboration_links(tx, id)?;
+            changed(tx.execute(
+                "DELETE FROM reply_jobs WHERE id=? AND status='failed'",
+                [id],
+            )?)?;
+            if let Some((collab_id, task_id)) = links {
+                collaboration::after_dismiss_job(tx, collab_id, task_id)?;
+            }
+        }
         Change::SetTheme { dark } => {
             tx.execute("UPDATE preferences SET dark=? WHERE id=1", [dark])?;
         }
@@ -729,12 +798,24 @@ pub(crate) async fn change_workspace(
 mod tests {
     use super::*;
 
+    fn downgrade_from_v8(connection: &Connection) {
+        connection
+            .execute_batch(
+                "ALTER TABLE reply_jobs DROP COLUMN collaboration_id;
+                 ALTER TABLE reply_jobs DROP COLUMN collaboration_task_id;
+                 DROP TABLE collaboration_tasks;
+                 DROP TABLE collaborations;",
+            )
+            .unwrap();
+    }
+
     #[test]
     fn terminal_history_migration_preserves_existing_messages_and_jobs() {
         for version in [1, 2] {
             let directory = tempfile::tempdir().unwrap();
             let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
             connection.execute_batch(include_str!("schema.sql")).unwrap();
+            downgrade_from_v8(&connection);
             connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
             connection.execute_batch(
                 "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
@@ -760,7 +841,7 @@ mod tests {
 
             let database = Database::open(directory.path()).unwrap();
             database.transaction(|tx| {
-                assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
+                assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 8);
                 let workspace = snapshot(tx, database.data_dir())?;
                 assert_eq!(workspace.messages[0].text, "existing message");
                 assert!(workspace.messages[0].terminal_id.is_none());
@@ -779,6 +860,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        downgrade_from_v8(&connection);
         connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
@@ -807,7 +889,7 @@ mod tests {
 
         let database = Database::open(directory.path()).unwrap();
         database.transaction(|tx| {
-            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
+            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 8);
             let workspace = snapshot(tx, database.data_dir())?;
             assert_eq!(workspace.agents["programmer"].name, "程序");
             assert_eq!(workspace.agents["tester"].name, "测试");
@@ -843,6 +925,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        downgrade_from_v8(&connection);
         connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "ALTER TABLE chat_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
@@ -862,7 +945,7 @@ mod tests {
 
         let database = Database::open(directory.path()).unwrap();
         database.transaction(|tx| {
-            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 7);
+            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 8);
             assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_groups') WHERE name='paused')", [], |row| row.get::<_, bool>(0))?);
             let workspace = snapshot(tx, database.data_dir())?;
             assert_eq!(workspace.groups[0].draft, "草稿");
@@ -929,6 +1012,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        downgrade_from_v8(&connection);
         connection.execute_batch("ALTER TABLE agents DROP COLUMN avatar; ALTER TABLE messages DROP COLUMN author_avatar;").unwrap();
         connection.execute_batch(
             "DROP TABLE group_naming_jobs;
@@ -991,6 +1075,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
         connection.execute_batch(include_str!("schema.sql")).unwrap();
+        downgrade_from_v8(&connection);
         connection.execute_batch(
             "ALTER TABLE agents DROP COLUMN avatar;
              ALTER TABLE messages DROP COLUMN author_avatar;
@@ -1189,5 +1274,45 @@ mod tests {
         tx.execute("INSERT INTO reply_jobs VALUES (4,'reply','queued',NULL)", []).unwrap();
         replies::stop_blocked_jobs(&tx).unwrap();
         assert_eq!(status(4), "queued");
+    }
+
+    #[test]
+    fn v7_collaboration_migration_preserves_existing_workspace_and_enables_multi_bot_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = Connection::open(directory.path().join("workspace.sqlite3")).unwrap();
+        connection.execute_batch(include_str!("schema.sql")).unwrap();
+        downgrade_from_v8(&connection);
+        connection.execute_batch(
+            "INSERT INTO agents(id,name,role,cli,avatar) VALUES
+                 ('git','Git助手','版本控制、代码提交、分支管理','codex',10),
+                 ('devops','DevOps','构建、部署、版本发布','codex',20);
+             INSERT INTO projects(id,name,path) VALUES ('project','项目','/project');
+             INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','发布群');
+             INSERT INTO group_members(group_id,agent_id,position) VALUES ('group','git',0),('group','devops',1);
+             INSERT INTO messages(id,group_id,text) VALUES ('old','group','历史消息');
+             UPDATE preferences SET selected='group',imported=1;
+             PRAGMA user_version=7;",
+        ).unwrap();
+        drop(connection);
+
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            assert_eq!(tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?, 8);
+            let workspace = snapshot(tx, database.data_dir())?;
+            assert_eq!(workspace.messages.len(), 1);
+            assert_eq!(workspace.messages[0].text, "历史消息");
+
+            send_message(tx, "group", "@DevOps @Git助手 进行提交git与发版")?;
+            let jobs: Vec<(String, Option<i64>, Option<i64>)> = tx
+                .prepare("SELECT agent_id, collaboration_id, collaboration_task_id FROM reply_jobs ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            // Only the first mentioned bot wakes up initially as the temporary coordinator.
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].0, "devops");
+            assert!(jobs[0].1.is_some());
+            assert!(jobs[0].2.is_none());
+            Ok(())
+        }).unwrap();
     }
 }
