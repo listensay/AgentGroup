@@ -1,13 +1,13 @@
 {
   "name": "agentgroup",
   "private": true,
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
     "assets:dev": "vite",
     "typecheck": "tsc -b",
-    "test:chat": "node --experimental-strip-types --test tests/chat-order.test.ts",
+    "test:chat": "node --experimental-strip-types --test tests/chat-order.test.ts tests/collaboration-board.test.ts tests/chat-features.test.ts tests/git-changes.test.ts",
     "build": "tauri build",
     "assets:build": "npm run typecheck && vite build",
     "tauri": "tauri"

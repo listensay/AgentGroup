@@ -13,8 +13,9 @@ import { SettingsPage } from "@/components/settings-page";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { isMentionStart, type AgentId, type AgentProfile } from "@/lib/chat";
-import { useWorkspace } from "@/lib/workspace";
+import { formatFileRef, isMentionStart, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
+import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
+import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
 import { useUpdates } from "@/lib/updates";
 
 type GroupDialog =
@@ -26,6 +27,15 @@ type ProjectDialog =
   | { type: "delete-project"; id: string; name: string };
 type OpenDialog = GroupDialog | ProjectDialog | { type: "groups" } | { type: "search" };
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MESSAGE = 8;
+
+function defaultImageName(file: File) {
+  if (file.name && file.name.trim()) return file.name.trim();
+  const ext = file.type.split("/")[1]?.replace("+xml", "") || "png";
+  return `截图.${ext === "jpeg" ? "jpg" : ext}`;
+}
+
 function App() {
   const store = useWorkspace();
   const updates = useUpdates();
@@ -36,14 +46,23 @@ function App() {
   const selected = workspace?.selected ?? undefined;
   const { dialog, showDialog, closeDialog } = useDialogState<OpenDialog>();
   const [page, setPage] = useState<Page>("chat");
+  const [locateTarget, setLocateTarget] = useState<LocateRequest | null>(null);
+  const [pendingImages, setPendingImages] = useState<Record<string, PendingImage[]>>({});
+  const [replyQuotes, setReplyQuotes] = useState<Record<string, Message>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const navigationRef = useRef<HTMLButtonElement>(null);
   const dialogOpener = useRef<HTMLButtonElement | null>(null);
   const movingFromSheet = useRef(false);
   const searchProjectTarget = useRef<string | null>(null);
+  const pendingGroupLocate = useRef<{ groupId: string; messageId: string } | null>(null);
+  const pendingImagesRef = useRef(pendingImages);
+  const locateNonce = useRef(0);
   const group = groups.find((entry) => entry.id === selected);
+  const currentProject = group ? projects.find((entry) => entry.id === group.projectId) : undefined;
   const draft = group?.draft ?? "";
+  const currentAttachments = group ? (pendingImages[group.id] ?? []) : [];
+  const currentQuote = group ? (replyQuotes[group.id] ?? null) : null;
   const targetGroup = (dialog?.type === "group-form" || dialog?.type === "add-group-members") && dialog.id ? groups.find((entry) => entry.id === dialog.id) : undefined;
   const targetProject = dialog?.type === "project-form" && dialog.id ? projects.find((entry) => entry.id === dialog.id) : undefined;
   const navigationOpen = dialog?.type === "groups" && dialog.open;
@@ -70,13 +89,58 @@ function App() {
     document.documentElement.classList.toggle("dark", !!workspace?.dark);
   }, [workspace?.dark]);
 
+  useEffect(() => {
+    pendingImagesRef.current = pendingImages;
+  }, [pendingImages]);
+
+  useEffect(() => () => {
+    for (const list of Object.values(pendingImagesRef.current)) {
+      for (const item of list) URL.revokeObjectURL(item.previewUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (group && pendingGroupLocate.current?.groupId === group.id) {
+      const { messageId } = pendingGroupLocate.current;
+      pendingGroupLocate.current = null;
+      locateConversationTarget({ kind: "message", id: messageId });
+      return;
+    }
+    setLocateTarget(null);
+  }, [group?.id]);
+
+  useEffect(() => {
+    function onGlobalKeyDown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "k") return;
+      if (dialog?.open && dialog.type !== "search" && dialog.type !== "groups") return;
+      event.preventDefault();
+      if (dialog?.type === "search" && dialog.open) {
+        closeDialog("search");
+        return;
+      }
+      movingFromSheet.current = navigationOpen;
+      const active = document.activeElement;
+      dialogOpener.current = movingFromSheet.current
+        ? navigationRef.current
+        : active instanceof HTMLButtonElement
+          ? active
+          : null;
+      showDialog({ type: "search" });
+    }
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [dialog, navigationOpen, showDialog, closeDialog]);
+
   function navigate(next: Page) {
     setPage(next);
     closeDialog();
   }
 
   async function selectGroup(id: string) {
-    if (await change({ type: "selectGroup", id })) navigate("chat");
+    if (!await change({ type: "selectGroup", id })) return false;
+    navigate("chat");
+    return true;
   }
 
   async function saveGroup(fields: GroupFields, projectId: string, id?: string) {
@@ -96,8 +160,41 @@ function App() {
     if (await change({ type: "addGroupMembers", id, members })) closeDialog("add-group-members");
   }
 
+  function clearGroupExtras(groupIds: string[]) {
+    if (!groupIds.length) return;
+    setPendingImages((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const id of groupIds) {
+        const list = next[id];
+        if (!list) continue;
+        for (const item of list) URL.revokeObjectURL(item.previewUrl);
+        delete next[id];
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+    setReplyQuotes((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const id of groupIds) {
+        if (next[id]) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }
+
   async function deleteRecord(type: "deleteGroup" | "deleteProject", id: string) {
-    if (await change({ type, id })) closeDialog(type === "deleteGroup" ? "delete-group" : "delete-project");
+    const affectedGroups = type === "deleteGroup"
+      ? [id]
+      : groups.filter((entry) => entry.projectId === id).map((entry) => entry.id);
+    if (await change({ type, id })) {
+      clearGroupExtras(affectedGroups);
+      closeDialog(type === "deleteGroup" ? "delete-group" : "delete-project");
+    }
   }
 
   function toggleProject(id: string, collapsed: boolean) {
@@ -112,6 +209,125 @@ function App() {
     if (group) store.setDraft(group.id, value);
   }
 
+  function locateConversationTarget(target: LocateTarget) {
+    locateNonce.current += 1;
+    setLocateTarget({ ...target, nonce: locateNonce.current });
+  }
+
+  function addImages(groupId: string, files: File[]): string | null {
+    const existing = pendingImagesRef.current[groupId] ?? [];
+    const remaining = MAX_ATTACHMENTS_PER_MESSAGE - existing.length;
+    if (remaining <= 0) return `单条消息最多添加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片`;
+    let error: string | null = null;
+    const accepted: PendingImage[] = [];
+    for (const file of files) {
+      if (accepted.length >= remaining) {
+        error = `单条消息最多添加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片`;
+        break;
+      }
+      if (file.size === 0) {
+        error = "图片内容为空";
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        error = "图片大小不能超过 20 MB";
+        continue;
+      }
+      accepted.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        file,
+        name: defaultImageName(file),
+        mimeType: file.type || "image/png",
+        size: file.size,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+    if (accepted.length) {
+      setPendingImages((current) => ({
+        ...current,
+        [groupId]: [...(current[groupId] ?? []), ...accepted],
+      }));
+    }
+    return error;
+  }
+
+  function removeImage(groupId: string, imageId: string) {
+    setPendingImages((current) => {
+      const list = current[groupId];
+      if (!list) return current;
+      const target = list.find((item) => item.id === imageId);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      const nextList = list.filter((item) => item.id !== imageId);
+      const next = { ...current };
+      if (nextList.length) next[groupId] = nextList;
+      else delete next[groupId];
+      return next;
+    });
+  }
+
+  function quoteMessage(groupId: string, message: Message) {
+    setReplyQuotes((current) => ({ ...current, [groupId]: message }));
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+    });
+  }
+
+  function clearQuote(groupId: string) {
+    setReplyQuotes((current) => {
+      if (!current[groupId]) return current;
+      const next = { ...current };
+      delete next[groupId];
+      return next;
+    });
+  }
+
+  async function sendGroupMessage(groupId: string): Promise<boolean> {
+    const images = pendingImagesRef.current[groupId] ?? [];
+    const quote = replyQuotes[groupId] ?? null;
+    const staged: StagedAttachment[] = [];
+    try {
+      for (const image of images) {
+        const saved = await saveImageAttachment(image.file);
+        staged.push(saved);
+      }
+    } catch (cause) {
+      for (const item of staged) {
+        void removeStagedAttachment(item.storageName).catch(() => undefined);
+      }
+      store.reportError(`保存图片失败：${String(cause)}`);
+      return false;
+    }
+    const ok = await change({
+      type: "sendMessage",
+      groupId,
+      text: draft,
+      attachments: staged.length ? staged : undefined,
+      quoteId: quote?.id ?? null,
+    });
+    if (ok) {
+      clearGroupExtras([groupId]);
+    } else {
+      for (const item of staged) {
+        void removeStagedAttachment(item.storageName).catch(() => undefined);
+      }
+    }
+    return ok;
+  }
+
+  async function selectSearchMessage(hit: MessageSearchHit) {
+    dialogOpener.current = null;
+    if (group?.id === hit.groupId) {
+      navigate("chat");
+      locateConversationTarget({ kind: "message", id: hit.id });
+      return;
+    }
+    void toggleProject(hit.projectId, false);
+    pendingGroupLocate.current = { groupId: hit.groupId, messageId: hit.id };
+    if (!await selectGroup(hit.groupId)) {
+      pendingGroupLocate.current = null;
+    }
+  }
+
   function mention(id: AgentId, range?: { start: number; end: number }) {
     const field = composerRef.current;
     if (!field || !group?.members.includes(id)) return;
@@ -122,6 +338,23 @@ function App() {
     setDraft(prefix + after.replace(/^ /, ""));
     requestAnimationFrame(() => {
       if (field !== composerRef.current) return;
+      field.focus();
+      field.setSelectionRange(prefix.length, prefix.length);
+    });
+  }
+
+  function referenceFile(relativePath: string) {
+    const field = composerRef.current;
+    if (!group) return;
+    const start = field ? field.selectionStart : draft.length;
+    const end = field ? field.selectionEnd : draft.length;
+    const before = draft.slice(0, start);
+    const after = draft.slice(end);
+    const needsSpace = /\S$/.test(before);
+    const prefix = `${before}${needsSpace ? " " : ""}${formatFileRef(relativePath)} `;
+    setDraft(prefix + after.replace(/^ /, ""));
+    requestAnimationFrame(() => {
+      if (!field || field !== composerRef.current) return;
       field.focus();
       field.setSelectionRange(prefix.length, prefix.length);
     });
@@ -205,8 +438,22 @@ function App() {
       onNavigate={navigate}
     />
   );
-  const details = group && <GroupDetails group={group} agents={agents} onMention={mention}
-    onAddMembers={(trigger) => openGroupDialog({ type: "add-group-members", id: group.id }, trigger)} />;
+  const details = group && (
+    <GroupDetails
+      group={group}
+      project={currentProject}
+      agents={agents}
+      messages={workspace?.messages ?? []}
+      collaborations={workspace?.collaborations ?? []}
+      onMention={mention}
+      onReferenceFile={referenceFile}
+      onAddMembers={(trigger) => openGroupDialog({ type: "add-group-members", id: group.id }, trigger)}
+      onEditGroup={(trigger) => openGroupDialog({ type: "group-form", id: group.id, projectId: group.projectId }, trigger)}
+      onLocate={locateConversationTarget}
+      onCancelCollaboration={(id) => change({ type: "cancelCollaboration", id })}
+      onRetryJob={(id) => change({ type: "retryJob", id })}
+    />
+  );
   const navigation = (
     <SheetTrigger asChild>
       <Button type="button" ref={navigationRef} variant="ghost" size="icon-sm" className="hidden max-[760px]:inline-flex" aria-label="打开导航">
@@ -244,17 +491,36 @@ function App() {
             inert={page !== "chat"}
             data-chat={!!group || undefined}
             className={page === "chat"
-              ? "chat-conversation grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-background text-sm text-foreground data-[chat=true]:grid-cols-[minmax(0,1fr)_clamp(218px,19vw,284px)] max-sm:data-[chat=true]:grid-cols-1"
+              ? "chat-conversation grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-background text-sm text-foreground data-[chat=true]:grid-cols-[minmax(0,1fr)_clamp(268px,23vw,344px)] max-sm:data-[chat=true]:grid-cols-1"
               : "hidden"}
           >
             <PageHeader compact title={group?.name ?? "项目"} navigation={page === "chat" ? navigation : undefined} />
             {group ? (
               <>
-                <Conversation key={group.id} group={group} agents={agents} messages={workspace.messages} draft={draft} composerRef={composerRef}
+                <Conversation
+                  key={group.id}
+                  group={group}
+                  project={currentProject}
+                  agents={agents}
+                  messages={workspace.messages}
+                  draft={draft}
+                  attachments={currentAttachments}
+                  replyQuote={currentQuote}
+                  composerRef={composerRef}
                   visible={page === "chat"}
-                  onDraft={setDraft} onSend={() => change({ type: "sendMessage", groupId: group.id, text: draft })} onMention={mention}
+                  locateTarget={locateTarget}
+                  onDraft={setDraft}
+                  onAddImages={(files) => addImages(group.id, files)}
+                  onRemoveImage={(id) => removeImage(group.id, id)}
+                  onClearQuote={() => clearQuote(group.id)}
+                  onQuote={(message) => quoteMessage(group.id, message)}
+                  onLocateMessage={(id) => locateConversationTarget({ kind: "message", id })}
+                  onSend={() => sendGroupMessage(group.id)}
+                  onMention={mention}
                   replyProgress={replyProgress}
-                  onRetry={(id) => change({ type: "retryJob", id })} onDismissJob={(id) => change({ type: "dismissJob", id })} />
+                  onRetry={(id) => change({ type: "retryJob", id })}
+                  onDismissJob={(id) => change({ type: "dismissJob", id })}
+                />
                 <aside className="col-start-2 row-span-full min-h-0 min-w-0 border-l border-separator bg-background max-sm:hidden" aria-label="群组详情">{details}</aside>
               </>
             ) : (
@@ -278,8 +544,14 @@ function App() {
         <SheetTitle className="sr-only">导航</SheetTitle>
         {sidebar}
       </SheetContent>
-      <SearchDialog open={dialog?.type === "search" && dialog.open} projects={projects} groups={groups}
-        onDismiss={() => closeDialog("search")} onCloseAutoFocus={restoreDialogFocus}
+      <SearchDialog
+        open={dialog?.type === "search" && dialog.open}
+        projects={projects}
+        groups={groups}
+        currentGroup={group}
+        currentMessages={workspace.messages}
+        onDismiss={() => closeDialog("search")}
+        onCloseAutoFocus={restoreDialogFocus}
         onSelectGroup={(result) => {
           toggleProject(result.projectId, false);
           dialogOpener.current = null;
@@ -290,7 +562,9 @@ function App() {
           searchProjectTarget.current = project.id;
           if (window.matchMedia("(max-width: 760px)").matches) showDialog({ type: "groups" });
           else closeDialog("search");
-        }} />
+        }}
+        onSelectMessage={(hit) => { void selectSearchMessage(hit); }}
+      />
       {dialog?.type === "project-form" && (
         <FormDialog key={dialog.id ?? "new-project"} open={dialog.open} title={targetProject ? "编辑项目" : "新建项目"}
           onDismiss={() => closeDialog("project-form")} onCloseAutoFocus={restoreDialogFocus}>

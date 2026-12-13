@@ -39,6 +39,58 @@ export interface ReplyJob {
   messageId: string;
   status: "queued" | "running" | "failed";
   error: string | null;
+  collaborationId?: number | null;
+  collaborationTaskId?: number | null;
+}
+
+export type CollaborationStatus =
+  | "planning"
+  | "active"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type CollaborationTaskStatus =
+  | "waiting"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export interface CollaborationTask {
+  id: number;
+  collaborationId: number;
+  taskKey: string;
+  agentId: string | null;
+  agentName: string;
+  title: string;
+  description: string;
+  dependsOn: string[];
+  status: CollaborationTaskStatus;
+  resultMessageId: string | null;
+  resultSummary: string | null;
+  error: string | null;
+  lastError: string | null;
+  attempt: number;
+  createdBy: string | null;
+  position: number;
+}
+
+export interface Collaboration {
+  id: number;
+  groupId: string;
+  requestId: string;
+  anchorMessageId: string;
+  coordinatorId: string | null;
+  participants: AgentId[];
+  status: CollaborationStatus;
+  reworkCount: number;
+  maxReworkRounds: number;
+  continuationNote: string | null;
+  updatedAt: number;
+  tasks: CollaborationTask[];
 }
 
 export interface ReplyProgress {
@@ -55,6 +107,54 @@ export interface ReplyActivity {
   output: string;
 }
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  path: string;
+  byteSize: number;
+}
+
+export interface StagedAttachment {
+  name: string;
+  mimeType: string;
+  storageName: string;
+  byteSize: number;
+}
+
+export interface PendingImage {
+  id: string;
+  file: File;
+  name: string;
+  mimeType: string;
+  size: number;
+  previewUrl: string;
+}
+
+export interface ProjectFileEntry {
+  path: string;
+  isDir: boolean;
+}
+
+export interface MessageSearchHit {
+  id: string;
+  groupId: string;
+  groupName: string;
+  projectId: string;
+  projectName: string;
+  authorName: string | null;
+  text: string;
+  at: number;
+}
+
+export type GroupJobStatus = "running" | "failed" | null;
+
+export function groupJobStatus(jobs: ReplyJob[]): GroupJobStatus {
+  if (jobs.some((job) => job.status === "running" || job.status === "queued")) return "running";
+  if (jobs.some((job) => job.status === "failed")) return "failed";
+  return null;
+}
+
 export interface Group {
   id: string;
   projectId: string;
@@ -69,6 +169,7 @@ export interface Group {
 export interface Message {
   id: string;
   replyTo: string | null;
+  quoteId?: string | null;
   authorId: AgentId | null;
   authorName: string | null;
   authorRole: string | null;
@@ -78,6 +179,7 @@ export interface Message {
   text: string;
   at: number;
   terminalId: number | null;
+  attachments?: MessageAttachment[];
 }
 
 export type ConversationEntry =
@@ -118,6 +220,80 @@ export function conversationEntries(messages: Message[], jobs: ReplyJob[]): Conv
 
 export function isMentionStart(text: string, index: number) {
   return text[index] === "@" && !/[\w@]/.test(text.charAt(index - 1));
+}
+
+export interface FileRefRange {
+  start: number;
+  end: number;
+  path: string;
+}
+
+export function isFileRefStart(text: string, index: number) {
+  return text[index] === "#" && !/[\w#]/.test(text.charAt(index - 1));
+}
+
+export function formatFileRef(path: string) {
+  return /\s/.test(path) ? `#"${path}"` : `#${path}`;
+}
+
+function looksLikeFilePath(candidate: string) {
+  if (!candidate || candidate.startsWith("#")) return false;
+  if (candidate.includes("/")) return candidate.length > 1 && /[A-Za-z0-9_\u4e00-\u9fff]/.test(candidate);
+  return /^[^/\\:*?"<>|]+\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(candidate);
+}
+
+function trimTrailingRefPunctuation(raw: string) {
+  let value = raw;
+  while (value.length > 0 && /[.,;:!?，。；：！？】」》)]$/.test(value)) {
+    value = value.slice(0, -1);
+  }
+  return value;
+}
+
+export function fileRefRanges(text: string): FileRefRange[] {
+  const ranges: FileRefRange[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    if (!isFileRefStart(text, index)) continue;
+    const wordStart = text.slice(0, index).search(/\S+$/);
+    if (wordStart >= 0 && /^(?:https?:\/\/|mailto:)/i.test(text.slice(wordStart, index))) continue;
+    if (text[index + 1] === "\"") {
+      const close = text.indexOf("\"", index + 2);
+      if (close > index + 2) {
+        const candidate = text.slice(index + 2, close);
+        if (!/[\r\n]/.test(candidate) && looksLikeFilePath(candidate)) {
+          ranges.push({ start: index, end: close + 1, path: candidate });
+          index = close;
+          continue;
+        }
+      }
+    }
+    const rest = text.slice(index + 1);
+    const match = rest.match(/^[^\s"'`<>()[\]{}，。；：！？、】【「」『』《》（）]+/);
+    if (!match) continue;
+    const candidate = trimTrailingRefPunctuation(match[0]);
+    if (!looksLikeFilePath(candidate)) continue;
+    const end = index + 1 + candidate.length;
+    ranges.push({ start: index, end, path: candidate });
+    index = end - 1;
+  }
+  return ranges;
+}
+
+export function joinProjectPath(root: string, relative: string) {
+  const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+  const cleanRoot = root.replace(/[\\/]+$/, "");
+  const cleanRel = relative.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+  return `${cleanRoot}${sep}${cleanRel}`;
+}
+
+export function messageExcerpt(message: Pick<Message, "text" | "attachments">, maxChars = 120) {
+  const raw = message.text.trim();
+  const attachments = message.attachments ?? [];
+  const base = raw === "[图片]" && attachments.length > 0
+    ? `[图片] ${attachments.map((item) => item.name).join("、")}`
+    : raw;
+  const compact = base.replace(/\s+/g, " ");
+  return compact.length > maxChars ? `${compact.slice(0, maxChars).trimEnd()}…` : compact;
 }
 
 // Prefer the longest full name when members share a prefix, including names with spaces.

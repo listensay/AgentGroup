@@ -8,10 +8,19 @@ use std::{
 };
 
 use serde::Serialize;
-use tauri::AppHandle;
-use tokio::{process::Command, time::timeout};
+use tauri::{AppHandle, Manager};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::{Instant, timeout},
+};
 
-use crate::workbench::{Workbench, session_directory};
+use crate::{
+    database::{Database, WorkbenchLease},
+    workbench::{Workbench, session_directory},
+};
+
+const PROBE_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +60,148 @@ struct CodexCatalogModel {
 struct ClaudeSettings {
     model: Option<String>,
     env: Option<BTreeMap<String, String>>,
+}
+
+enum ProbeError {
+    TimedOut,
+    Io(std::io::Error),
+}
+
+struct ProbeChild<'a> {
+    child: tokio::process::Child,
+    lease: Option<&'a WorkbenchLease>,
+    confirmed_exit: bool,
+}
+
+impl ProbeChild<'_> {
+    async fn terminate_and_confirm(&mut self) {
+        if self.confirmed_exit {
+            return;
+        }
+        #[cfg(unix)]
+        let mut group_kill_failed = false;
+        #[cfg(not(unix))]
+        let group_kill_failed = false;
+        #[cfg(unix)]
+        let mut killed_group = false;
+        #[cfg(not(unix))]
+        let killed_group = false;
+
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 0 && pid != std::process::id() as i32)
+        {
+            if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
+                killed_group = true;
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                group_kill_failed = true;
+            }
+        }
+
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if !group_kill_failed {
+                self.confirmed_exit = true;
+            }
+            return;
+        }
+
+        if !killed_group && self.child.start_kill().is_err() {
+            if matches!(self.child.try_wait(), Ok(Some(_))) && !group_kill_failed {
+                self.confirmed_exit = true;
+            }
+            return;
+        }
+
+        if matches!(
+            timeout(PROBE_EXIT_WAIT_TIMEOUT, self.child.wait()).await,
+            Ok(Ok(_))
+        ) && !group_kill_failed
+        {
+            self.confirmed_exit = true;
+        }
+    }
+}
+
+impl Drop for ProbeChild<'_> {
+    fn drop(&mut self) {
+        if self.confirmed_exit {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 0 && pid != std::process::id() as i32)
+        {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        if let Some(lease) = self.lease {
+            lease.defer_until_restart();
+        }
+    }
+}
+
+async fn read_pipe<Reader: AsyncRead + Unpin>(pipe: Option<Reader>) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buffer).await?;
+    }
+    Ok(buffer)
+}
+
+async fn run_probe_command(
+    mut command: Command,
+    duration: Duration,
+    workbench_lease: Option<&WorkbenchLease>,
+) -> Result<std::process::Output, ProbeError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().map_err(ProbeError::Io)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut probe = ProbeChild {
+        child,
+        lease: workbench_lease,
+        confirmed_exit: false,
+    };
+
+    let outcome = timeout(duration, async {
+        let (stdout, stderr) = tokio::try_join!(read_pipe(stdout), read_pipe(stderr))?;
+        let status = probe.child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(output)) => {
+            probe.confirmed_exit = true;
+            Ok(output)
+        }
+        Ok(Err(error)) => {
+            probe.terminate_and_confirm().await;
+            Err(ProbeError::Io(error))
+        }
+        Err(_) => {
+            probe.terminate_and_confirm().await;
+            Err(ProbeError::TimedOut)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -289,19 +440,26 @@ pub(crate) async fn detect_cli_environment() -> Result<BTreeMap<&'static str, Cl
 #[tauri::command]
 pub(crate) async fn get_cli_models(app: AppHandle, cli: String, member_id: Option<String>) -> Result<CliModelReport, String> {
     let session = session_directory().map_err(|error| error.to_string())?;
+    let workbench_lease = member_id
+        .as_deref()
+        .map(|id| app.state::<Database>().acquire_workbench(id));
     let bench = match member_id {
         Some(id) => Workbench::member(&app, &id, &cli)?,
         None => Workbench::open(session.path().join("profile"), &cli).map_err(|e| e.to_string())?,
     };
     match cli.as_str() {
-        "codex" => codex_models(&bench, session.path()).await,
+        "codex" => codex_models(&bench, session.path(), workbench_lease.as_ref()).await,
         "claude" => claude_models(&bench),
-        "agy" => agy_models(&bench, session.path()).await,
+        "agy" => agy_models(&bench, session.path(), workbench_lease.as_ref()).await,
         _ => Err(format!("Unsupported CLI: {cli}")),
     }
 }
 
-async fn codex_models(bench: &Workbench, session: &Path) -> Result<CliModelReport, String> {
+async fn codex_models(
+    bench: &Workbench,
+    session: &Path,
+    workbench_lease: Option<&WorkbenchLease>,
+) -> Result<CliModelReport, String> {
     let codex_home = &bench.config_dir;
     let config_path = codex_home.join("config.toml");
     let config: toml::Value = match std::fs::read_to_string(&config_path) {
@@ -345,25 +503,36 @@ async fn codex_models(bench: &Workbench, session: &Path) -> Result<CliModelRepor
     if let Some(default_model) = &default_model {
         add_model(&mut models, default_model, default_model);
     }
-    let probe = async {
-        let mut command = cli_environment().await.ok()?.command("codex").ok()?;
-        bench.configure(&mut command, session);
-        command.args(["debug", "models"]).stdin(Stdio::null()).output().await.ok()
-    };
-    if let Ok(Some(output)) = timeout(Duration::from_secs(15), probe).await
-        && output.status.success()
-        && let Ok(catalog) = serde_json::from_slice::<CodexCatalog>(&output.stdout)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let environment = timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        cli_environment(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    if let Some(environment) = environment
+        && let Ok(mut command) = environment.command("codex")
     {
-        models.clear();
-        models.extend(catalog.models.into_iter().map(|model| {
-            let name = model.display_name.unwrap_or_else(|| model.slug.clone());
-            CliModel {
-                id: model.slug,
-                name,
+        bench.configure(&mut command, session);
+        command.args(["debug", "models"]);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero()
+            && let Ok(output) = run_probe_command(command, remaining, workbench_lease).await
+            && output.status.success()
+            && let Ok(catalog) = serde_json::from_slice::<CodexCatalog>(&output.stdout)
+        {
+            models.clear();
+            models.extend(catalog.models.into_iter().map(|model| {
+                let name = model.display_name.unwrap_or_else(|| model.slug.clone());
+                CliModel {
+                    id: model.slug,
+                    name,
+                }
+            }));
+            if let Some(default_model) = &default_model {
+                add_model(&mut models, default_model, default_model);
             }
-        }));
-        if let Some(default_model) = &default_model {
-            add_model(&mut models, default_model, default_model);
         }
     }
 
@@ -407,40 +576,100 @@ fn read_codex_model(config_dir: &Path) -> Option<String> {
     non_empty(config.get("model").and_then(toml::Value::as_str).map(str::to_owned))
 }
 
-pub(crate) fn default_model(data_dir: &Path, member_id: &str, cli: &str) -> Option<String> {
-    let valid_member = !member_id.is_empty() && member_id.bytes().all(|b| b.is_ascii_alphanumeric());
-    match cli {
-        "codex" => {
-            if valid_member {
-                let dir = data_dir.join("workbenches").join(member_id).join("codex").join(".codex");
-                if let Some(model) = read_codex_model(&dir) {
-                    return Some(model);
-                }
-            }
-            let host = env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| env::home_dir().map(|p| p.join(".codex")));
-            host.and_then(|dir| read_codex_model(&dir))
+pub(crate) struct DefaultModelResolver<'a> {
+    data_dir: &'a Path,
+    host_codex: Option<Option<String>>,
+    env_claude: Option<Option<String>>,
+    host_claude: Option<Option<String>>,
+}
+
+impl<'a> DefaultModelResolver<'a> {
+    pub(crate) fn new(data_dir: &'a Path) -> Self {
+        Self {
+            data_dir,
+            host_codex: None,
+            env_claude: None,
+            host_claude: None,
         }
-        "claude" => {
-            if let Some(model) = non_empty(env::var("ANTHROPIC_MODEL").ok()) {
-                return Some(model);
-            }
-            if valid_member {
-                let dir = data_dir.join("workbenches").join(member_id).join("claude").join(".claude");
-                if let Ok(settings) = claude_settings(&dir) {
-                    let env_model = settings.env.as_ref().and_then(|vars| vars.get("ANTHROPIC_MODEL").cloned());
-                    if let Some(model) = non_empty(env_model).or_else(|| non_empty(settings.model)) {
+    }
+
+    fn host_codex_model(&mut self) -> Option<String> {
+        self.host_codex
+            .get_or_insert_with(|| {
+                let host = env::var_os("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| env::home_dir().map(|p| p.join(".codex")));
+                host.and_then(|dir| read_codex_model(&dir))
+            })
+            .clone()
+    }
+
+    fn env_claude_model(&mut self) -> Option<String> {
+        self.env_claude
+            .get_or_insert_with(|| non_empty(env::var("ANTHROPIC_MODEL").ok()))
+            .clone()
+    }
+
+    fn host_claude_model(&mut self) -> Option<String> {
+        self.host_claude
+            .get_or_insert_with(|| {
+                claude_provider_env()
+                    .ok()
+                    .and_then(|mut vars| non_empty(vars.remove("ANTHROPIC_MODEL")))
+            })
+            .clone()
+    }
+
+    pub(crate) fn resolve(&mut self, member_id: &str, cli: &str) -> Option<String> {
+        let valid_member =
+            !member_id.is_empty() && member_id.bytes().all(|b| b.is_ascii_alphanumeric());
+        match cli {
+            "codex" => {
+                if valid_member {
+                    let dir = self
+                        .data_dir
+                        .join("workbenches")
+                        .join(member_id)
+                        .join("codex")
+                        .join(".codex");
+                    if let Some(model) = read_codex_model(&dir) {
                         return Some(model);
                     }
                 }
+                self.host_codex_model()
             }
-            claude_provider_env()
-                .ok()
-                .and_then(|mut vars| non_empty(vars.remove("ANTHROPIC_MODEL")))
+            "claude" => {
+                if let Some(model) = self.env_claude_model() {
+                    return Some(model);
+                }
+                if valid_member {
+                    let dir = self
+                        .data_dir
+                        .join("workbenches")
+                        .join(member_id)
+                        .join("claude")
+                        .join(".claude");
+                    if let Ok(settings) = claude_settings(&dir) {
+                        let env_model = settings
+                            .env
+                            .as_ref()
+                            .and_then(|vars| vars.get("ANTHROPIC_MODEL").cloned());
+                        if let Some(model) =
+                            non_empty(env_model).or_else(|| non_empty(settings.model))
+                        {
+                            return Some(model);
+                        }
+                    }
+                }
+                self.host_claude_model()
+            }
+            _ => None,
         }
-        _ => None,
     }
+}
+
+pub(crate) fn default_model(data_dir: &Path, member_id: &str, cli: &str) -> Option<String> {
+    DefaultModelResolver::new(data_dir).resolve(member_id, cli)
 }
 
 fn claude_models(bench: &Workbench) -> Result<CliModelReport, String> {
@@ -478,14 +707,20 @@ fn is_claude_model_variable(key: &str) -> bool {
         || key.starts_with("ANTHROPIC_DEFAULT_") && key.ends_with("_MODEL")
 }
 
-async fn agy_models(bench: &Workbench, session: &Path) -> Result<CliModelReport, String> {
+async fn agy_models(
+    bench: &Workbench,
+    session: &Path,
+    workbench_lease: Option<&WorkbenchLease>,
+) -> Result<CliModelReport, String> {
     let mut command = cli_environment().await?.command("agy")?;
     bench.configure(&mut command, session);
-    command.arg("models").stdin(Stdio::null());
-    let output = timeout(Duration::from_secs(15), command.output())
+    command.arg("models");
+    let output = run_probe_command(command, Duration::from_secs(15), workbench_lease)
         .await
-        .map_err(|_| "Timed out while reading Agy models".to_owned())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            ProbeError::TimedOut => "Timed out while reading Agy models".to_owned(),
+            ProbeError::Io(error) => error.to_string(),
+        })?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
@@ -518,6 +753,53 @@ fn add_model(models: &mut Vec<CliModel>, id: &str, name: &str) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_probe_defers_pending_and_later_removals_until_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let member = "0123456789abcdef0123456789abcdef";
+        let path = directory.path().join("workbenches").join(member);
+        Workbench::open(path.join("claude"), "claude").unwrap();
+        let running = database.acquire_workbench(member);
+        let probe = database.acquire_workbench(member);
+        database.schedule_workbench_removal(member);
+
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        let cancelled = timeout(
+            Duration::from_millis(50),
+            run_probe_command(command, Duration::from_secs(5), Some(&probe)),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        drop(probe);
+        drop(running);
+        assert!(path.is_dir());
+        database.schedule_workbench_removal(member);
+        assert!(path.is_dir());
+        drop(database);
+
+        let _reopened = Database::open(directory.path()).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_allows_removal_after_confirmed_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let path = directory.path().join("workbenches/planner");
+        Workbench::open(path.join("claude"), "claude").unwrap();
+        let probe = database.acquire_workbench("planner");
+        database.schedule_workbench_removal("planner");
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        let result = run_probe_command(command, Duration::from_millis(50), Some(&probe)).await;
+        assert!(matches!(result, Err(ProbeError::TimedOut)));
+        assert!(path.is_dir());
+        drop(probe);
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn commands_and_child_tools_prefer_the_login_shell_path() {

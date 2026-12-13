@@ -140,7 +140,7 @@ impl Workbench {
         let (dir, mcp_name) = match cli {
             "codex" => (".codex", "config.toml"),
             "claude" => (".claude", "mcp.json"),
-            "agy" => (".gemini/config", "mcp_config.json"),
+            "agy" => ("workspace/.agents", "mcp_config.json"),
             _ => return Err("不支持的 CLI".into()),
         };
         let config_dir = home.join(dir);
@@ -151,6 +151,16 @@ impl Workbench {
             config_dir.join("skills")
         };
         fs::create_dir_all(&config_dir)?;
+        if cli == "agy" {
+            let previous = home.join(".gemini/config");
+            for name in [mcp_name, "hooks.json", "skills"] {
+                let source = previous.join(name);
+                let target = config_dir.join(name);
+                if source.try_exists()? && !target.try_exists()? {
+                    fs::rename(source, target)?;
+                }
+            }
+        }
         fs::create_dir_all(&skills)?;
         #[cfg(unix)]
         {
@@ -177,6 +187,9 @@ impl Workbench {
     }
 
     fn environment(&self) -> Vec<(&'static str, PathBuf)> {
+        if self.cli == "agy" {
+            return Vec::new();
+        }
         let mut vars = vec![
             ("HOME", self.home.clone()),
             ("USERPROFILE", self.home.clone()),
@@ -213,17 +226,28 @@ impl Workbench {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_task(
         &self,
         command: &mut Command,
         project: &Path,
         control: &Path,
     ) -> DbResult<()> {
+        self.for_task_with_dirs(command, project, control, &[])
+    }
+
+    pub fn for_task_with_dirs(
+        &self,
+        command: &mut Command,
+        project: &Path,
+        control: &Path,
+        extra_dirs: &[&Path],
+    ) -> DbResult<()> {
         self.configure(command, project);
         match self.cli.as_str() {
-            "codex" => Self::codex_task(command, project),
-            "claude" => self.claude_task(command, project, control),
-            "agy" => self.agy_task(command, project, control),
+            "codex" => Self::codex_task(command, project, extra_dirs),
+            "claude" => self.claude_task(command, project, control, extra_dirs),
+            "agy" => self.agy_task(command, project, control, extra_dirs),
             _ => unreachable!(),
         }
     }
@@ -231,6 +255,7 @@ impl Workbench {
     fn codex_task(
         command: &mut Command,
         project: &Path,
+        extra_dirs: &[&Path],
     ) -> DbResult<()> {
         // Trust this invocation's project without replacing member settings.
         let key = toml::Value::String(project.to_string_lossy().into_owned());
@@ -246,6 +271,9 @@ impl Workbench {
         command
             .args(["--dangerously-bypass-approvals-and-sandbox", "--add-dir"])
             .arg(project);
+        for dir in extra_dirs {
+            command.arg("--add-dir").arg(dir);
+        }
         Ok(())
     }
 
@@ -254,6 +282,7 @@ impl Workbench {
         command: &mut Command,
         project: &Path,
         control: &Path,
+        extra_dirs: &[&Path],
     ) -> DbResult<()> {
         let hook = format!("{} --reply-hook {}", shell_quote(&env::current_exe()?.to_string_lossy()), shell_quote(&control.to_string_lossy()));
         let hooks: serde_json::Map<String, Value> = ["Stop", "StopFailure", "Interrupt"].into_iter()
@@ -272,7 +301,11 @@ impl Workbench {
             .arg("--mcp-config")
             .arg(&self.mcp)
             .args(["--dangerously-skip-permissions", "--add-dir"])
-            .arg(project)
+            .arg(project);
+        for dir in extra_dirs {
+            command.arg("--add-dir").arg(dir);
+        }
+        command
             .arg("--settings")
             .arg(json!({
                 "hooks":hooks,
@@ -287,10 +320,9 @@ impl Workbench {
         command: &mut Command,
         project: &Path,
         control: &Path,
+        extra_dirs: &[&Path],
     ) -> DbResult<()> {
-        // Agy reads hooks and MCP from its home or actual workspace. Keep the
-        // bridge in the member's home and route each invocation through its env,
-        // so concurrent projects cannot overwrite each other's control paths.
+        let workspace = self.config_dir.parent().unwrap();
         let reply_server = json!({"command":env::current_exe()?,"args":["--reply-control"]});
         let mut config: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
         config["mcpServers"].as_object_mut().ok_or("缺少 mcpServers 对象")?
@@ -308,13 +340,21 @@ impl Workbench {
             "Stop":[hook]
         }));
         atomic_write(&hook_path, &hooks.to_string())?;
+        let mut trusted = vec![project, workspace];
+        trusted.extend(extra_dirs.iter().copied());
         command
             .env("AGENTGROUP_REPLY_CONTROL", control)
             .args(["--dangerously-skip-permissions", "--add-dir"])
             .arg(project)
+            .arg("--add-dir")
+            .arg(workspace);
+        for dir in extra_dirs {
+            command.arg("--add-dir").arg(dir);
+        }
+        command
             .arg("--settings")
             .arg(json!({
-                "trustedWorkspaces":[project],
+                "trustedWorkspaces": trusted,
                 "toolPermission":"always-proceed",
                 "allowNonWorkspaceAccess":true
             }).to_string());
@@ -381,6 +421,7 @@ impl Workbench {
         let login = match self.cli.as_str() {
             "claude" => "auth login",
             "codex" => "login",
+            "agy" => return "agy login".into(),
             _ => "",
         };
         #[cfg(not(windows))]
@@ -427,6 +468,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_uses_native_profile_and_keeps_member_customizations() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("member");
+        let previous = home.join(".gemini/config");
+        fs::create_dir_all(previous.join("skills/example")).unwrap();
+        fs::write(previous.join("skills/example/SKILL.md"), "example").unwrap();
+        fs::write(previous.join("hooks.json"), "{}").unwrap();
+        let config = r#"{"mcpServers":{"example":{"command":"tool"}}}"#;
+        fs::write(previous.join("mcp_config.json"), config).unwrap();
+        for _ in 0..2 {
+            let bench = Workbench::open(home.clone(), "agy").unwrap();
+            assert_eq!(bench.config_dir, home.join("workspace/.agents"));
+            assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), config);
+            assert!(bench.config_dir.join("hooks.json").is_file());
+            assert!(bench.skills.join("example/SKILL.md").is_file());
+            assert_eq!(bench.login_command(), "agy login");
+            let mut models = Command::new("agy");
+            bench.configure(&mut models, root.path());
+            assert!(!models.as_std().get_envs().any(|(key, _)| {
+                matches!(key.to_str(), Some("HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA"))
+                    || key.to_string_lossy().starts_with("XDG_")
+            }));
+        }
+    }
+
+    #[test]
     fn task_launch_grants_full_permissions_and_preserves_native_tools() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project.with spaces'项目");
@@ -453,8 +520,10 @@ mod tests {
             let native = command.as_std();
             assert_eq!(native.get_current_dir(), Some(project.as_path()));
             assert_ne!(native.get_current_dir(), Some(control.path()));
-            assert!(native.get_envs().any(|(key, value)| key == "HOME" && value == Some(bench.home.as_os_str())));
-            if cli != "agy" {
+            if cli == "agy" {
+                assert!(!native.get_envs().any(|(key, _)| key == "HOME"));
+            } else {
+                assert!(native.get_envs().any(|(key, value)| key == "HOME" && value == Some(bench.home.as_os_str())));
                 assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), member_config);
             }
             assert_eq!(fs::read_to_string(project.join(".agents/mcp_config.json")).unwrap(), project_config);
@@ -491,7 +560,9 @@ mod tests {
                 } else {
                     assert_eq!(settings["toolPermission"], "always-proceed");
                     assert_eq!(settings["allowNonWorkspaceAccess"], true);
-                    assert_eq!(settings["trustedWorkspaces"], json!([project]));
+                    let workspace = bench.home.join("workspace");
+                    assert_eq!(settings["trustedWorkspaces"], json!([project, workspace]));
+                    assert!(args.windows(2).any(|pair| pair[0] == "--add-dir" && Path::new(&pair[1]) == workspace));
                     let config: Value = serde_json::from_str(&fs::read_to_string(&bench.mcp).unwrap()).unwrap();
                     let servers = config["mcpServers"].as_object().unwrap();
                     assert_eq!(servers.len(), 2);

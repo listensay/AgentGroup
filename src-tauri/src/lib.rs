@@ -1,7 +1,9 @@
+mod attachments;
 mod codex_rollout;
 mod collaboration;
 mod database;
 mod environment;
+mod git_changes;
 mod group_naming;
 mod legacy;
 mod project_files;
@@ -9,7 +11,9 @@ mod replies;
 mod reply_control;
 mod roles;
 mod terminal;
+mod terminal_storage;
 mod workbench;
+mod workspace_search;
 mod updates;
 
 use tauri::Manager;
@@ -69,6 +73,7 @@ pub fn run() {
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
             app.manage(db);
             app.manage(replies::ReplyQueue::new());
+            app.manage(git_changes::GitChangeTracker::default());
             app.manage(terminal::Terminals::default());
             app.manage(updates::Updates::default());
             tauri::async_runtime::spawn(replies::run(app.handle().clone()));
@@ -89,6 +94,13 @@ pub fn run() {
             terminal::write_reply_terminal,
             terminal::resize_reply_terminal,
             terminal::stop_reply_terminal,
+            attachments::save_image_attachment,
+            attachments::remove_staged_attachment,
+            attachments::read_message_attachment,
+            workspace_search::search_project_files,
+            workspace_search::search_messages,
+            git_changes::get_project_git_changes,
+            git_changes::get_project_git_diff,
             database::get_workspace,
             database::change_workspace,
             database::save_draft,

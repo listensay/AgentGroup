@@ -32,6 +32,7 @@ CREATE TABLE messages (
     group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
     author_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
     reply_to TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    quote_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
     author_name TEXT,
     author_role TEXT,
     author_cli TEXT,
@@ -41,10 +42,21 @@ CREATE TABLE messages (
     at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
 );
 CREATE INDEX messages_in_group ON messages(group_id);
+CREATE TABLE message_attachments (
+    id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+    mime_type TEXT NOT NULL CHECK (length(trim(mime_type)) > 0),
+    storage_name TEXT NOT NULL UNIQUE CHECK (length(trim(storage_name)) > 0),
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX attachments_in_message ON message_attachments(message_id, position);
 CREATE TABLE reply_terminals (
     id INTEGER PRIMARY KEY,
     message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
-    snapshot TEXT NOT NULL
+    snapshot BLOB NOT NULL,
+    byte_size INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE collaborations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,4 +120,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 8;
+PRAGMA user_version = 10;

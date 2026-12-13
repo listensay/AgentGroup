@@ -1,6 +1,6 @@
 import { useRef, useState, type RefObject } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { Bot, ChevronRight, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
+import { Bot, ChevronRight, CircleAlert, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -9,7 +9,8 @@ import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
-import type { Group, Project } from "@/lib/chat";
+import { Spinner } from "@/components/ui/spinner";
+import { groupJobStatus, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
 
 export type Page = "chat" | "members" | "settings";
 type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
@@ -43,6 +44,36 @@ interface ProjectEntryProps extends Pick<SidebarProps, "selected" | "page" | "on
   groups: Group[];
 }
 
+function GroupStatusMark({ status }: { status: GroupJobStatus }) {
+  if (status === "running") {
+    return (
+      <span
+        className="ml-auto inline-flex shrink-0 items-center text-cobalt dark:text-sky-300"
+        data-group-status="running"
+        role="status"
+        aria-label="运行中"
+        title="运行中"
+      >
+        <Spinner className="size-3.5" aria-hidden="true" />
+      </span>
+    );
+  }
+  if (status === "failed") {
+    return (
+      <span
+        className="ml-auto inline-flex shrink-0 items-center text-destructive"
+        data-group-status="failed"
+        role="status"
+        aria-label="执行失败"
+        title="执行失败"
+      >
+        <CircleAlert className="size-3.5" aria-hidden="true" />
+      </span>
+    );
+  }
+  return null;
+}
+
 function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: GroupEntryProps) {
   const [contextOpen, setContextOpen] = useState(false);
   const row = useRef<HTMLButtonElement>(null);
@@ -50,6 +81,7 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
   const openingDialog = useRef(false);
   const menuLabel = `${group.name}的操作`;
   const PinIcon = group.pinnedAt ? PinOff : Pin;
+  const status = groupJobStatus(group.jobs);
 
   function menuItems(Item: typeof DropdownMenuItem, trigger: RefObject<HTMLButtonElement | null>) {
     function openDialog(action: GroupAction) {
@@ -82,8 +114,9 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
         <SidebarMenuItem>
           <Button type="button" ref={row} variant="ghost" className="h-auto min-h-10 w-full min-w-0 justify-start gap-2 rounded-nav px-2 py-1 pr-10 text-body-sm font-medium hover:bg-sidebar-accent aria-current:bg-sidebar-accent aria-current:text-sidebar-accent-foreground aria-current:hover:bg-sidebar-accent" aria-current={current || undefined}
             onClick={() => onSelect(group.id)}>
-            {group.pinnedAt != null && <Pin className="size-3.5 text-muted-foreground" role="img" aria-label="已置顶" />}
+            {group.pinnedAt != null && <Pin className="size-3.5 shrink-0 text-muted-foreground" role="img" aria-label="已置顶" />}
             <span className="truncate">{group.name}</span>
+            <GroupStatusMark status={status} />
           </Button>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
@@ -110,6 +143,7 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
   const openingDialog = useRef(false);
   const expanded = !project.collapsed;
   const menuLabel = `${project.name}的操作`;
+  const collapsedStatus = !expanded ? groupJobStatus(groups.flatMap((group) => group.jobs)) : null;
 
   function openDialog(action: (project: Project, trigger: HTMLButtonElement) => void) {
     if (!row.current) return;
@@ -136,9 +170,10 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
               <CollapsibleTrigger asChild>
                 <Button type="button" ref={row} variant="ghost" className="group/folder h-10 min-w-0 justify-start gap-2 rounded-nav px-2 py-1 text-left text-body-sm" data-project-id={project.id}
                   aria-label={`${expanded ? "收起" : "展开"}项目 ${project.name}`}>
-                  <ChevronRight aria-hidden="true" className="size-3.5 transition-transform group-data-[state=open]/folder:rotate-90" />
-                  <Folder aria-hidden="true" />
+                  <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-data-[state=open]/folder:rotate-90" />
+                  <Folder aria-hidden="true" className="shrink-0" />
                   <strong className="truncate font-medium">{project.name}</strong>
+                  <GroupStatusMark status={collapsedStatus} />
                 </Button>
               </CollapsibleTrigger>
               <Button type="button" variant="ghost" size="icon-sm" className="size-8 opacity-0 group-hover/project:opacity-100 group-focus-within/project:opacity-100 pointer-coarse:opacity-100" aria-label={`在${project.name}中新建群组`}
@@ -164,7 +199,9 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
 }
 
 export function Sidebar({ projects, groups, selected, page, updateAvailable, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
-  const nativeMacWindow = isTauri() && navigator.userAgent.includes("Macintosh");
+  const isMac = navigator.userAgent.includes("Macintosh");
+  const nativeMacWindow = isTauri() && isMac;
+  const searchTitle = `搜索项目、群组或消息 (${isMac ? "⌘K" : "Ctrl+K"})`;
   return (
     <div className="sidebar-navigation flex h-full min-h-0 select-none flex-col">
       <SidebarHeader className="gap-0 p-0">
@@ -176,7 +213,7 @@ export function Sidebar({ projects, groups, selected, page, updateAvailable, onS
             <span className="font-display text-subheading font-medium">AgentGroup</span>
           </div>
           <Button type="button" variant="ghost" size="icon-sm"
-            aria-label="搜索项目或群组" title="搜索项目或群组" aria-haspopup="dialog"
+            aria-label="搜索项目、群组或消息" title={searchTitle} aria-haspopup="dialog"
             onClick={(event) => onSearch(event.currentTarget)}>
             <Search aria-hidden="true" />
           </Button>

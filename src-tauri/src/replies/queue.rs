@@ -1,0 +1,227 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use rusqlite::{Transaction, params};
+use tauri::{AppHandle, Manager};
+use tokio::{sync::watch, task::Id};
+
+use super::{
+    Job,
+    prompt::{
+        StandardPromptInput, append_collaboration_prompt, append_standard_prompt,
+        build_base_prompt, load_members_and_targets, load_quote_and_attachments,
+    },
+};
+use crate::{
+    collaboration,
+    database::{Agent, Database, DbResult},
+};
+
+pub(crate) struct ReplyQueue(watch::Sender<()>);
+
+impl ReplyQueue {
+    pub(crate) fn new() -> Self {
+        Self(watch::channel(()).0)
+    }
+
+    pub(crate) fn wake(&self) {
+        self.0.send_replace(());
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
+    }
+}
+
+pub(super) fn stop_job_chain(tx: &Transaction<'_>, job: &Job, error: &str) -> DbResult<()> {
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error=? WHERE id=?",
+        (error, job.id),
+    )?;
+    if let Some(collaboration_id) = job.collaboration_id {
+        collaboration::fail_job(tx, collaboration_id, job.collaboration_task_id, error)?;
+    }
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
+         WHERE status='queued' AND id<>? AND EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.id=reply_jobs.message_id AND coalesce(m.reply_to,m.id)=?
+         )",
+        params![job.id, job.request_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn stop_blocked_jobs(tx: &Transaction<'_>) -> DbResult<()> {
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
+         WHERE status='queued' AND EXISTS (
+             SELECT 1 FROM reply_jobs failed
+             JOIN messages failed_message ON failed_message.id=failed.message_id
+             JOIN messages failed_request ON failed_request.id=coalesce(failed_message.reply_to,failed_message.id)
+             JOIN messages queued_message ON queued_message.id=reply_jobs.message_id
+             WHERE failed.status='failed'
+               AND failed.error<>'前序任务执行失败，后续任务已停止'
+               AND failed_request.id=coalesce(queued_message.reply_to,queued_message.id)
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(super) fn running(tx: &Transaction<'_>, id: i64) -> DbResult<bool> {
+    if id < 0 {
+        return Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_naming_jobs WHERE id=? AND status='running')",
+            [-id],
+            |row| row.get(0),
+        )?);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE id=? AND status='running')",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) async fn cancelled(app: &AppHandle, id: i64) {
+    let db = app.state::<Database>();
+    let mut changes = app.state::<ReplyQueue>().subscribe();
+    loop {
+        if matches!(db.transaction(|tx| running(tx, id)), Ok(false))
+            || changes.changed().await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn claim(
+    tx: &Transaction<'_>,
+    active: &HashMap<Id, Arc<Job>>,
+) -> DbResult<Option<Job>> {
+    claim_with_data_dir(tx, None, active)
+}
+
+pub(super) fn claim_with_data_dir(
+    tx: &Transaction<'_>,
+    data_dir: Option<&Path>,
+    active: &HashMap<Id, Arc<Job>>,
+) -> DbResult<Option<Job>> {
+    stop_blocked_jobs(tx)?;
+    let mut candidates = tx.prepare(
+        "SELECT j.id, j.group_id, p.path FROM reply_jobs j
+         JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
+         JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
+         WHERE j.status='queued' ORDER BY request.rowid,j.id",
+    )?;
+    let mut rows = candidates.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let group_id: String = row.get(1)?;
+        let mut path = PathBuf::from(row.get::<_, String>(2)?);
+        if path.is_absolute() {
+            path = path.canonicalize().unwrap_or(path);
+        }
+        if active
+            .values()
+            .any(|job| job.group_id == group_id || job.path == path)
+        {
+            continue;
+        }
+
+        let (mut job, turn, request, request_quote_id, task, source_message_id, dispatcher_name) = tx.query_row(
+            "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
+                    request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
+                    j.collaboration_id, j.collaboration_task_id, request.quote_id
+             FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
+             JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
+            [id],
+            |row| {
+                let agent = Agent {
+                    name: row.get(2)?,
+                    avatar: row.get(14)?,
+                    role: row.get(3)?,
+                    cli: row.get(4)?,
+                    model: row.get(5)?,
+                    default_model: None,
+                };
+                let group_name: String = row.get(6)?;
+                let topic: String = row.get(7)?;
+                let agent_id: String = row.get(0)?;
+                let session_id = row
+                    .get::<_, Option<String>>(11)?
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                let prompt = build_base_prompt(&agent_id, &agent, &group_name, &topic);
+                let job = Job {
+                    id,
+                    group_id,
+                    path,
+                    agent_id,
+                    request_id: row.get(1)?,
+                    agent,
+                    members: Vec::new(),
+                    prompt,
+                    attachments: Vec::new(),
+                    session_id,
+                    collaboration_id: row.get(15)?,
+                    collaboration_task_id: row.get(16)?,
+                };
+                Ok((
+                    job,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                ))
+            },
+        )?;
+
+        let (extra_context, attachment_paths) = load_quote_and_attachments(
+            tx,
+            data_dir,
+            &job.request_id,
+            request_quote_id.as_deref(),
+        )?;
+        job.attachments = attachment_paths;
+
+        let (members, targets) = load_members_and_targets(tx, &job.group_id, &job.agent_id)?;
+        job.members = members;
+
+        if let Some(collaboration_id) = job.collaboration_id {
+            append_collaboration_prompt(tx, &mut job, collaboration_id, turn)?;
+            if !extra_context.is_empty() {
+                job.prompt.push_str(&extra_context);
+            }
+            if let Some(task_id) = job.collaboration_task_id {
+                collaboration::mark_task_running(tx, task_id)?;
+            }
+            tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
+            return Ok(Some(job));
+        }
+
+        append_standard_prompt(
+            tx,
+            &mut job,
+            StandardPromptInput {
+                turn,
+                request,
+                extra_context,
+                task,
+                source_message_id,
+                dispatcher_name,
+                targets,
+            },
+        )?;
+        tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
+        return Ok(Some(job));
+    }
+    Ok(None)
+}

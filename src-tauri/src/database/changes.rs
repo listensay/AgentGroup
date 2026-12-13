@@ -1,0 +1,488 @@
+use std::path::Path;
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::Deserialize;
+
+use super::{
+    Database, DbResult, changed, collect_rows,
+    mentions::{mentions, rewrite_draft_mentions},
+    workspace::{self, Agent, Workspace, group_members},
+};
+use crate::{
+    attachments::{self, MAX_ATTACHMENTS_PER_MESSAGE, StagedAttachment},
+    collaboration, group_naming,
+    replies::ReplyQueue,
+    roles::ROLES,
+};
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn send_message(tx: &Transaction<'_>, group_id: &str, text: &str) -> DbResult<()> {
+    send_message_with_options(tx, None, group_id, text, &[], None)
+}
+
+pub(crate) fn send_message_with_options(
+    tx: &Transaction<'_>,
+    data_dir: Option<&Path>,
+    group_id: &str,
+    text: &str,
+    attachments_list: &[StagedAttachment],
+    quote_id: Option<&str>,
+) -> DbResult<()> {
+    if attachments_list.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(format!("单条消息最多添加 {MAX_ATTACHMENTS_PER_MESSAGE} 张图片").into());
+    }
+    let text = text.trim();
+    if text.is_empty() && attachments_list.is_empty() {
+        return Err("请输入消息内容".into());
+    }
+    let quote_id = quote_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let quoted_author_id = if let Some(qid) = quote_id {
+        tx.query_row(
+            "SELECT author_id FROM messages WHERE id=? AND group_id=?",
+            params![qid, group_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .ok_or("引用的消息已不存在")?
+    } else {
+        None
+    };
+    for attachment in attachments_list {
+        if !attachments::is_valid_storage_name(&attachment.storage_name) {
+            return Err("图片附件无效".into());
+        }
+        if let Some(dir) = data_dir {
+            let Some(path) = attachments::resolve_path(dir, &attachment.storage_name) else {
+                return Err("图片附件无效".into());
+            };
+            if !path.is_file() {
+                return Err("图片附件已丢失，请重新添加".into());
+            }
+        }
+    }
+    let stored_text = if text.is_empty() { "[图片]" } else { text };
+    let message_id: String = tx.query_row(
+        "INSERT INTO messages(group_id,text,quote_id) VALUES (?,?,?) RETURNING id",
+        params![group_id, stored_text, quote_id],
+        |r| r.get(0),
+    )?;
+    for (position, attachment) in attachments_list.iter().enumerate() {
+        let name = attachment.name.trim();
+        let name = if name.is_empty() { "image.png" } else { name };
+        tx.execute(
+            "INSERT INTO message_attachments(message_id,name,mime_type,storage_name,byte_size,position)
+             VALUES (?,?,?,?,?,?)",
+            params![
+                message_id,
+                name,
+                attachment.mime_type.trim(),
+                attachment.storage_name,
+                attachment.byte_size.max(0),
+                i64::try_from(position)?,
+            ],
+        )?;
+    }
+    let members: Vec<_> = group_members(tx, group_id)?
+        .into_iter()
+        .filter(|(id, _)| id != "assistant")
+        .collect();
+    let targets = mentions(text, &members);
+    let mut mentioned_ids = Vec::new();
+    for (_, target) in &targets {
+        if !mentioned_ids.iter().any(|id| id == target) {
+            mentioned_ids.push((*target).to_owned());
+        }
+    }
+    if mentioned_ids.len() >= 2 {
+        collaboration::create_collaboration(tx, group_id, &message_id, &mentioned_ids)?;
+    } else if !collaboration::try_resume_on_user_message(
+        tx,
+        group_id,
+        &message_id,
+        stored_text,
+        &mentioned_ids,
+    )? {
+        let quoted_member = quoted_author_id
+            .as_deref()
+            .and_then(|aid| members.iter().find(|(id, _)| id == aid))
+            .map(|(id, _)| id);
+        let default_recipient = quoted_member
+            .or_else(|| members.iter().find(|(id, _)| id == "planner").map(|(id, _)| id))
+            .or_else(|| members.first().map(|(id, _)| id));
+        for (id, _) in &members {
+            let addressed = if mentioned_ids.is_empty() {
+                default_recipient == Some(id)
+            } else {
+                mentioned_ids.iter().any(|target| target == id)
+            };
+            if addressed {
+                tx.execute(
+                    "INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES (?,?,?)",
+                    params![group_id, id, message_id],
+                )?;
+            }
+        }
+    }
+    tx.execute("UPDATE chat_groups SET draft='' WHERE id=?", [group_id])?;
+    Ok(())
+}
+
+pub(super) fn set_members(tx: &Transaction<'_>, group_id: &str, members: &[String]) -> DbResult<()> {
+    for (id, _) in group_members(tx, group_id)? {
+        if id == "assistant" || !members.contains(&id) {
+            tx.execute(
+                "DELETE FROM group_members WHERE group_id=? AND agent_id=?",
+                (group_id, id),
+            )?;
+        }
+    }
+    for (position, id) in members
+        .iter()
+        .filter(|id| id.as_str() != "assistant")
+        .enumerate()
+    {
+        tx.execute(
+            "INSERT INTO group_members(group_id,agent_id,position) VALUES (?,?,?)
+             ON CONFLICT(group_id,agent_id) DO UPDATE SET position=excluded.position",
+            params![group_id, id, i64::try_from(position)?],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent) -> DbResult<()> {
+    if agent.avatar.is_some_and(|avatar| !(1..=100).contains(&avatar)) {
+        return Err("头像无效".into());
+    }
+    let name = agent.name.trim();
+    let role = agent.role.trim();
+    if let Some(id) = id {
+        let old_name: String =
+            tx.query_row("SELECT name FROM agents WHERE id=?", [&id], |r| r.get(0))?;
+        if old_name != name {
+            rewrite_draft_mentions(tx, &id, name)?;
+        }
+        changed(tx.execute(
+            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1) WHERE id=?",
+            params![name, role, agent.cli, agent.model, agent.avatar, id],
+        )?)?;
+    } else {
+        tx.execute(
+            "INSERT INTO agents(name,role,cli,model,avatar) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1))",
+            params![name, role, agent.cli, agent.model, agent.avatar],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum Change {
+    SaveProject {
+        id: Option<String>,
+        name: String,
+        path: String,
+    },
+    DeleteProject {
+        id: String,
+    },
+    CollapseProject {
+        id: String,
+        collapsed: bool,
+    },
+    SaveGroup {
+        id: Option<String>,
+        project_id: String,
+        #[serde(default)]
+        name: String,
+        topic: String,
+        members: Option<Vec<String>>,
+    },
+    AddGroupMembers {
+        id: String,
+        members: Vec<String>,
+    },
+    DeleteGroup {
+        id: String,
+    },
+    PinGroup {
+        id: String,
+    },
+    SelectGroup {
+        id: String,
+    },
+    SaveAgent {
+        id: Option<String>,
+        profile: Agent,
+    },
+    DeleteAgent {
+        id: String,
+    },
+    SendMessage {
+        group_id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<StagedAttachment>,
+        #[serde(default)]
+        quote_id: Option<String>,
+    },
+    RetryJob {
+        id: i64,
+    },
+    DismissJob {
+        id: i64,
+    },
+    CancelCollaboration {
+        id: i64,
+    },
+    SetTheme {
+        dark: bool,
+    },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_change(tx: &Transaction<'_>, change: Change) -> DbResult<()> {
+    apply_change_with_dir(tx, None, change)
+}
+
+pub(super) fn apply_change_with_dir(
+    tx: &Transaction<'_>,
+    data_dir: Option<&Path>,
+    change: Change,
+) -> DbResult<()> {
+    match change {
+        Change::SaveProject { id, name, path } => {
+            let directory = Path::new(&path);
+            if !directory.is_absolute() || !directory.is_dir() {
+                return Err("请选择有效的项目目录".into());
+            }
+            if let Some(id) = id {
+                changed(tx.execute(
+                    "UPDATE projects SET name=?,path=? WHERE id=?",
+                    (name.trim(), path, id),
+                )?)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO projects(name,path) VALUES (?,?)",
+                    (name.trim(), path),
+                )?;
+            }
+        }
+        Change::DeleteProject { id } => {
+            changed(tx.execute("DELETE FROM projects WHERE id=?", [id])?)?
+        }
+        Change::CollapseProject { id, collapsed } => changed(tx.execute(
+            "UPDATE projects SET collapsed=? WHERE id=?",
+            (collapsed, id),
+        )?)?,
+        Change::SaveGroup {
+            id,
+            project_id,
+            name,
+            topic,
+            members,
+        } => {
+            let new = id.is_none();
+            let topic = topic.trim();
+            if new && topic.is_empty() {
+                return Err("请输入群组需求".into());
+            }
+            let id = match id {
+                Some(id) => {
+                    tx.execute(
+                        "DELETE FROM group_naming_jobs WHERE group_id=? AND EXISTS (
+                            SELECT 1 FROM chat_groups WHERE id=? AND (name<>? OR topic<>?)
+                         )",
+                        params![id, id, name.trim(), topic],
+                    )?;
+                    changed(tx.execute(
+                        "UPDATE chat_groups SET name=?,topic=? WHERE id=?",
+                        (name.trim(), topic, &id),
+                    )?)?;
+                    id
+                }
+                None => tx.query_row(
+                    "INSERT INTO chat_groups(project_id,name,topic) VALUES (?,?,?) RETURNING id",
+                    (project_id.as_str(), topic, topic),
+                    |r| r.get(0),
+                )?,
+            };
+            if let Some(members) = members {
+                set_members(tx, &id, &members)?;
+            } else if new {
+                for (position, role) in ROLES.iter().filter(|role| role.id != "assistant").enumerate()
+                {
+                    tx.execute(
+                        "INSERT INTO group_members(group_id,agent_id,position) SELECT ?,id,? FROM agents WHERE id=?",
+                        params![id, position as i64, role.id],
+                    )?;
+                }
+                if group_members(tx, &id)?.is_empty() {
+                    let members = collect_rows(
+                        tx,
+                        "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    set_members(tx, &id, &members)?;
+                }
+            }
+            if new {
+                tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [&project_id])?;
+                tx.execute("UPDATE preferences SET selected=? WHERE id=1", [&id])?;
+                send_message(tx, &id, topic)?;
+                group_naming::enqueue(tx, &id, topic)?;
+            }
+        }
+        Change::AddGroupMembers { id, members } => {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_groups WHERE id=?)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err("群组已不存在".into());
+            }
+            let mut position: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position),-1)+1 FROM group_members WHERE group_id=?",
+                [&id],
+                |row| row.get(0),
+            )?;
+            for member in members
+                .iter()
+                .filter(|member| member.as_str() != "assistant")
+            {
+                position += i64::try_from(tx.execute(
+                    "INSERT INTO group_members(group_id,agent_id,position) VALUES (?,?,?)
+                     ON CONFLICT(group_id,agent_id) DO NOTHING",
+                    params![id, member, position],
+                )?)?;
+            }
+        }
+        Change::DeleteGroup { id } => {
+            changed(tx.execute("DELETE FROM chat_groups WHERE id=?", [id])?)?
+        }
+        Change::PinGroup { id } => changed(tx.execute(
+            "UPDATE chat_groups SET pinned_at=CASE WHEN pinned_at IS NULL THEN CAST(unixepoch('subsec')*1000 AS INTEGER) END WHERE id=?",
+            [id],
+        )?)?,
+        Change::SelectGroup { id } => {
+            tx.execute("UPDATE preferences SET selected=? WHERE id=1", [id])?;
+        }
+        Change::SaveAgent { id, profile } => save_agent(tx, id, profile)?,
+        Change::DeleteAgent { id } => {
+            if id == "assistant" {
+                tx.execute("DELETE FROM group_naming_jobs", [])?;
+            }
+            changed(tx.execute("DELETE FROM agents WHERE id=?", [id])?)?;
+        }
+        Change::SendMessage {
+            group_id,
+            text,
+            attachments,
+            quote_id,
+        } => send_message_with_options(
+            tx,
+            data_dir,
+            &group_id,
+            &text,
+            &attachments,
+            quote_id.as_deref(),
+        )?,
+        Change::RetryJob { id } => {
+            changed(tx.execute(
+                "UPDATE reply_jobs SET status='queued',error=NULL WHERE id=? AND status='failed'",
+                [id],
+            )?)?;
+            collaboration::on_retry_job(tx, id)?;
+        }
+        Change::DismissJob { id } => {
+            let links = collaboration::job_collaboration_links(tx, id)?;
+            changed(tx.execute(
+                "DELETE FROM reply_jobs WHERE id=? AND status='failed'",
+                [id],
+            )?)?;
+            if let Some((collab_id, task_id)) = links {
+                collaboration::after_dismiss_job(tx, collab_id, task_id)?;
+            }
+        }
+        Change::CancelCollaboration { id } => {
+            collaboration::cancel_collaboration(tx, id)?;
+        }
+        Change::SetTheme { dark } => {
+            tx.execute("UPDATE preferences SET dark=? WHERE id=1", [dark])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn save_draft(db: &Database, group_id: String, text: String) -> Result<(), String> {
+    db.transaction(|tx| {
+        changed(tx.execute(
+            "UPDATE chat_groups SET draft=? WHERE id=?",
+            params![text, group_id],
+        )?)
+    })
+}
+
+pub(super) fn change_workspace(
+    db: &Database,
+    queue: &ReplyQueue,
+    change: Change,
+) -> Result<Workspace, String> {
+    let deleted_agent_id = match &change {
+        Change::DeleteAgent { id } => Some(id.clone()),
+        _ => None,
+    };
+    let should_reclaim = matches!(
+        change,
+        Change::DeleteProject { .. } | Change::DeleteGroup { .. } | Change::DeleteAgent { .. }
+    );
+    let (mut updated, removed_attachments) = db.transaction(|tx| {
+        let removed_attachments = match &change {
+            Change::DeleteProject { id } => collect_rows(
+                tx,
+                "SELECT a.storage_name FROM message_attachments a
+                 JOIN messages m ON m.id = a.message_id
+                 JOIN chat_groups g ON g.id = m.group_id
+                 WHERE g.project_id = ?",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?,
+            Change::DeleteGroup { id } => collect_rows(
+                tx,
+                "SELECT a.storage_name FROM message_attachments a
+                 JOIN messages m ON m.id = a.message_id
+                 WHERE m.group_id = ?",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?,
+            _ => Vec::new(),
+        };
+        apply_change_with_dir(tx, Some(db.data_dir()), change)?;
+        tx.execute(
+            "UPDATE preferences SET selected=(SELECT id FROM chat_groups ORDER BY pinned_at DESC,rowid DESC LIMIT 1)
+             WHERE id=1 AND selected IS NULL",
+            [],
+        )?;
+        Ok((workspace::snapshot_raw(tx, db.data_dir())?, removed_attachments))
+    })?;
+    queue.wake();
+    workspace::populate_default_models(&mut updated, db.data_dir());
+    if !removed_attachments.is_empty() {
+        attachments::remove_files(db.data_dir(), &removed_attachments);
+    }
+    if let Some(agent_id) = deleted_agent_id {
+        db.schedule_workbench_removal(&agent_id);
+    }
+    if should_reclaim {
+        db.reclaim_space();
+    }
+    Ok(updated)
+}

@@ -1,11 +1,13 @@
 import { Fragment, Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, MessageSquare } from "lucide-react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { Check, ChevronRight, Copy, ExternalLink, ImageOff, MessageSquare, Reply } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Message as MessageRow, MessageAvatar, MessageContent, MessageFooter } from "@/components/ui/message";
@@ -15,14 +17,19 @@ import {
   SELF_NAME,
   conversationEntries,
   dayLabel,
+  messageExcerpt,
   timeLabel,
   type AgentCatalog,
   type AgentId,
   type Message,
+  type MessageAttachment,
   type ReplyActivity,
   type ReplyJob,
 } from "@/lib/chat";
+import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
 import { cliName } from "@/lib/cli";
+import { cn } from "@/lib/utils";
+import { readMessageAttachmentUrl } from "@/lib/workspace";
 import { Composer, type ComposerProps } from "./composer";
 import { usePendingAction } from "./dialogs";
 import { Avatar } from "./identity";
@@ -194,14 +201,31 @@ function MessageMetadata({ name, model, badgeVariant, own = false, children }: {
   </MessageFooter>;
 }
 
-function ConversationMessage({ avatar, terminal, metadata, actions, own = false, status, children }: {
+function ConversationMessage({
+  avatar,
+  terminal,
+  metadata,
+  actions,
+  own = false,
+  status,
+  messageId,
+  jobId,
+  highlighted = false,
+  children,
+}: {
   avatar?: ReactNode; terminal?: ReactNode; metadata: ReactNode; actions?: ReactNode;
-  own?: boolean; status?: ReplyJob["status"]; children: ReactNode;
+  own?: boolean; status?: ReplyJob["status"]; messageId?: string; jobId?: number;
+  highlighted?: boolean; children: ReactNode;
 }) {
   const column = own ? "col-start-1" : "col-start-2";
   const bodyRow = terminal ? "row-start-2" : "row-start-1";
   return <MessageRow role="article" align={own ? "end" : "start"} data-own={own} data-job-status={status}
-    className={`grid gap-x-2 gap-y-2.5 ${own ? "grid-cols-1" : "grid-cols-[34px_minmax(0,1fr)]"}`}>
+    data-message-id={messageId} data-job-id={jobId} data-highlighted={highlighted || undefined}
+    className={cn(
+      "grid gap-x-2 gap-y-2.5 rounded-cards transition-[box-shadow,background-color] duration-300",
+      own ? "grid-cols-1" : "grid-cols-[34px_minmax(0,1fr)]",
+      highlighted && "bg-primary/[0.04] ring-2 ring-primary/60 ring-offset-4 ring-offset-background",
+    )}>
     {!own && <MessageAvatar className={`col-start-1 ${bodyRow} self-end overflow-visible group-has-data-[slot=message-footer]/message:translate-y-0`}>
       {avatar}
     </MessageAvatar>}
@@ -214,13 +238,13 @@ function ConversationMessage({ avatar, terminal, metadata, actions, own = false,
   </MessageRow>;
 }
 
-function JobActivity({ job, name, avatar, model, badgeVariant, onRetry, onDismissJob }: JobActions & {
-  job: ReplyJob; name: string; avatar?: number | null; model: string; badgeVariant: RoleBadgeVariant;
+function JobActivity({ job, name, avatar, model, badgeVariant, highlighted, onRetry, onDismissJob }: JobActions & {
+  job: ReplyJob; name: string; avatar?: number | null; model: string; badgeVariant: RoleBadgeVariant; highlighted?: boolean;
 }) {
   const { busy, run } = usePendingAction();
   const terminal = job.status === "running" || job.status === "failed" && job.error !== "前序任务执行失败，后续任务已停止";
   return (
-    <ConversationMessage status={job.status} avatar={<Avatar avatar={avatar} className="size-[34px]" />}
+    <ConversationMessage status={job.status} jobId={job.id} highlighted={highlighted} avatar={<Avatar avatar={avatar} className="size-[34px]" />}
       terminal={terminal && job.status === "failed" ? <TerminalPanel jobId={job.id} active={false} label={`${name}的终端`} /> : undefined}
       metadata={<MessageMetadata name={name} model={model} badgeVariant={badgeVariant}>
           {job.status === "failed" && <span>执行失败</span>}
@@ -238,40 +262,276 @@ function JobActivity({ job, name, avatar, model, badgeVariant, onRetry, onDismis
   );
 }
 
-function ChatMessage({ message, model, badgeVariant, mentionName, members, agents, onMention }: {
-  message: Message; model: string; badgeVariant?: RoleBadgeVariant; mentionName?: string;
-  members: AgentId[]; agents: AgentCatalog; onMention: (id: AgentId) => void;
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for environments without Clipboard API permission.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function AttachmentThumbnail({
+  attachment,
+  single,
+  own,
+  onPreview,
+}: {
+  attachment: MessageAttachment;
+  single: boolean;
+  own: boolean;
+  onPreview: (attachment: MessageAttachment, url: string) => void;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFailed(false);
+    void readMessageAttachmentUrl(attachment)
+      .then((resolved) => {
+        if (!cancelled) setUrl(resolved);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => { cancelled = true; };
+  }, [attachment.id, attachment.mimeType]);
+
+  if (failed) {
+    return (
+      <div className={cn(
+        "flex items-center gap-2 rounded-sm border px-3 py-2 text-[12px]",
+        own ? "border-white/30 bg-white/10 text-white/90" : "border-separator bg-background text-chat-muted",
+      )}>
+        <ImageOff className="size-4 shrink-0" aria-hidden="true" />
+        <span className="truncate">{attachment.name}</span>
+      </div>
+    );
+  }
+
+  if (!url) {
+    return (
+      <div
+        aria-label={`加载图片 ${attachment.name}`}
+        className={cn(
+          "grid place-items-center rounded-sm",
+          single ? "h-40 w-56" : "h-36 w-full",
+          own ? "bg-white/15" : "bg-black/[0.05]",
+        )}
+      >
+        <Spinner className="size-4" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onPreview(attachment, url)}
+      aria-label={`查看图片 ${attachment.name}`}
+      title={attachment.name}
+      className={cn(
+        "block cursor-pointer overflow-hidden rounded-sm border transition-opacity hover:opacity-95 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+        single ? "w-fit max-w-full" : "w-full",
+        own ? "border-white/25 bg-black/15" : "border-separator bg-background",
+      )}
+    >
+      <img
+        src={url}
+        alt={attachment.name}
+        className={single ? "max-h-72 max-w-full object-contain" : "h-36 w-full object-cover"}
+      />
+    </button>
+  );
+}
+
+function ChatMessage({
+  message,
+  quotedMessage,
+  model,
+  badgeVariant,
+  mentionName,
+  highlighted,
+  members,
+  agents,
+  projectPath,
+  onMention,
+  onQuote,
+  onLocateMessage,
+  onPreviewImage,
+}: {
+  message: Message;
+  quotedMessage?: Message;
+  model: string;
+  badgeVariant?: RoleBadgeVariant;
+  mentionName?: string;
+  highlighted?: boolean;
+  members: AgentId[];
+  agents: AgentCatalog;
+  projectPath?: string;
+  onMention: (id: AgentId) => void;
+  onQuote: (message: Message) => void;
+  onLocateMessage: (id: string) => void;
+  onPreviewImage: (attachment: MessageAttachment, url: string) => void;
 }) {
   const { authorId, authorName, text, at, terminalId } = message;
+  const attachments = message.attachments ?? [];
   const own = authorName === null;
   const avatar = (authorId ? agents[authorId]?.avatar : undefined) ?? message.authorAvatar;
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  const hidePlaceholderText = attachments.length > 0 && text.trim() === "[图片]";
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  function handleCopy() {
+    const payload = hidePlaceholderText
+      ? attachments.map((item) => item.path || item.name).join("\n")
+      : text;
+    void copyTextToClipboard(payload).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimer.current = null;
+      }, 1800);
+    });
+  }
+
+  const actionControls = (
+    <span className={cn(
+      "inline-flex items-center gap-0.5 transition-opacity",
+      copied
+        ? "opacity-100"
+        : "opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100",
+    )}>
+      <button
+        type="button"
+        onClick={handleCopy}
+        aria-label={copied ? "已复制消息" : "复制消息"}
+        title={copied ? "已复制" : "复制"}
+        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-[12px] text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+        <span>{copied ? "已复制" : "复制"}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onQuote(message)}
+        aria-label="引用回复"
+        title="引用回复"
+        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-[12px] text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        <Reply className="size-3.5" aria-hidden="true" />
+        <span>引用</span>
+      </button>
+    </span>
+  );
+
   return (
-    <ConversationMessage own={own}
+    <ConversationMessage own={own} messageId={message.id} highlighted={highlighted}
       avatar={own ? undefined : authorId && mentionName
           ? <AvatarMenu name={mentionName} avatar={avatar} onMention={() => onMention(authorId)} />
           : <Avatar avatar={avatar} className="size-[34px]" />}
       terminal={terminalId != null ? <TerminalPanel jobId={terminalId} active={false} label={`${authorName ?? SELF_NAME}的终端`} /> : undefined}
       metadata={<MessageMetadata name={authorName ?? SELF_NAME} model={model} badgeVariant={badgeVariant} own={own}>
+          {own && actionControls}
           <time dateTime={new Date(at).toISOString()} className="shrink-0 tabular-nums">{timeLabel(at)}</time>
+          {!own && actionControls}
         </MessageMetadata>}>
         <Bubble variant={own ? "default" : "secondary"} align={own ? "end" : "start"}>
           <BubbleContent className="border-0">
-            {own ? <p className="whitespace-pre-wrap wrap-anywhere"><MentionText text={text} members={members} agents={agents} /></p>
-              : <MarkdownContent text={text} members={members} agents={agents} className="text-[14px] leading-7 [&_*]:text-[14px] [&_p]:leading-7" />}
+            {quotedMessage && (
+              <button
+                type="button"
+                onClick={() => onLocateMessage(quotedMessage.id)}
+                aria-label={`定位到${quotedMessage.authorName ?? SELF_NAME}的消息`}
+                className={cn(
+                  "mb-2 block w-full cursor-pointer rounded-sm border-l-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  own
+                    ? "border-white/70 bg-white/15 text-primary-foreground hover:bg-white/20"
+                    : "border-primary/60 bg-black/[0.04] text-chat-foreground hover:bg-black/[0.07]",
+                )}
+              >
+                <span className={cn("block truncate text-[12px] font-medium", own ? "text-white/95" : "text-chat-foreground")}>
+                  {quotedMessage.authorName ?? SELF_NAME}
+                </span>
+                <span className={cn("line-clamp-2 block text-[12px] leading-5", own ? "text-white/80" : "text-chat-muted")}>
+                  {messageExcerpt(quotedMessage, 160)}
+                </span>
+              </button>
+            )}
+            {attachments.length > 0 && (
+              <div className={cn(
+                attachments.length === 1 ? "flex flex-col items-start" : "grid grid-cols-2 gap-2",
+                !hidePlaceholderText && "mb-2",
+              )}>
+                {attachments.map((attachment) => (
+                  <AttachmentThumbnail
+                    key={attachment.id}
+                    attachment={attachment}
+                    single={attachments.length === 1}
+                    own={own}
+                    onPreview={onPreviewImage}
+                  />
+                ))}
+              </div>
+            )}
+            {!hidePlaceholderText && (
+              own
+                ? <p className="whitespace-pre-wrap wrap-anywhere"><MentionText text={text} members={members} agents={agents} projectPath={projectPath} own /></p>
+                : <MarkdownContent text={text} members={members} agents={agents} projectPath={projectPath} className="text-[14px] leading-7 [&_*]:text-[14px] [&_p]:leading-7" />
+            )}
           </BubbleContent>
         </Bubble>
     </ConversationMessage>
   );
 }
 
-export function Conversation({ messages, replyProgress, visible = true, onRetry, onDismissJob, ...composer }: ComposerProps & JobActions & {
+export function Conversation({
+  messages,
+  replyProgress,
+  locateTarget = null,
+  visible = true,
+  onRetry,
+  onDismissJob,
+  onQuote,
+  onLocateMessage,
+  ...composer
+}: ComposerProps & JobActions & {
   messages: Message[];
   replyProgress: Record<number, ReplyActivity>;
+  locateTarget?: LocateRequest | null;
   visible?: boolean;
+  onQuote: (message: Message) => void;
+  onLocateMessage: (id: string) => void;
 }) {
-  const { group, agents, draft, onMention } = composer;
+  const { group, project, agents, draft, onMention } = composer;
   const logRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const handledLocateNonce = useRef<number | null>(null);
+  const highlightTimer = useRef<number | null>(null);
+  const [highlightedTarget, setHighlightedTarget] = useState<LocateTarget | null>(null);
+  const [imagePreview, setImagePreview] = useState<{ attachment: MessageAttachment; url: string } | null>(null);
   const roleBadges = buildRoleBadgeMap(agents);
   const entries = conversationEntries(messages, group.jobs);
   const mentionAgents = { ...agents };
@@ -290,12 +550,45 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
     }
   }
   const members = [...mentionMembers];
+  const messagesById = new Map(messages.map((message) => [message.id, message]));
   const previousMessages = new Map(messages.map((message, index) => [message.id, messages[index - 1]]));
 
   useLayoutEffect(() => {
     const log = logRef.current;
     if (visible && log && follow.current && log.clientHeight > 0) log.scrollTop = log.scrollHeight;
-  }, [visible, messages.length, group.jobs, draft, replyProgress]);
+  }, [visible, messages.length, group.jobs, draft, composer.attachments.length, composer.replyQuote?.id, replyProgress]);
+
+  useEffect(() => () => {
+    if (highlightTimer.current !== null) window.clearTimeout(highlightTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !locateTarget || handledLocateNonce.current === locateTarget.nonce) return;
+    const log = logRef.current;
+    if (!log) return;
+    const escapedId = locateTarget.kind === "message"
+      ? (typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(locateTarget.id)
+        : locateTarget.id.replace(/["\\]/g, "\\$&"))
+      : "";
+    const selector = locateTarget.kind === "message"
+      ? `[data-message-id="${escapedId}"]`
+      : `[data-job-id="${locateTarget.id}"]`;
+    const target = log.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    handledLocateNonce.current = locateTarget.nonce;
+    follow.current = false;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedTarget({ kind: locateTarget.kind, id: locateTarget.id } as LocateTarget);
+    if (highlightTimer.current !== null) window.clearTimeout(highlightTimer.current);
+    highlightTimer.current = window.setTimeout(() => {
+      highlightTimer.current = null;
+      setHighlightedTarget((current) => {
+        if (!current) return null;
+        return current.kind === locateTarget.kind && current.id === locateTarget.id ? null : current;
+      });
+    }, 1800);
+  }, [locateTarget, visible, messages.length, group.jobs.length]);
 
   return (
     <section className="chat-conversation col-start-1 row-start-2 flex min-h-0 min-w-0 flex-col bg-background text-foreground" aria-label={`${group.name}的对话`}>
@@ -312,7 +605,9 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
               if (!agent) return null;
               const jobModel = agent.model || agent.defaultModel || cliName(agent.cli);
               const jobBadge = resolveRoleBadge(roleBadges, job.agentId, agent.name);
+              const isHighlighted = highlightedTarget?.kind === "job" && highlightedTarget.id === job.id;
               return <JobActivity key={`job:${job.id}`} job={job} name={agent.name} avatar={agent.avatar} model={jobModel} badgeVariant={jobBadge}
+                highlighted={isHighlighted}
                 onRetry={onRetry} onDismissJob={onDismissJob} />;
             }
             const { message } = entry;
@@ -326,11 +621,25 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
             const messageBadge = message.authorName === null
               ? undefined
               : resolveRoleBadge(roleBadges, message.authorId, message.authorName);
+            const isHighlighted = highlightedTarget?.kind === "message" && highlightedTarget.id === message.id;
             return (
               <Fragment key={message.id}>
                 {newDay && <Marker variant="separator"><MarkerContent>{dayLabel(message.at)}</MarkerContent></Marker>}
-                <ChatMessage message={message} model={messageModel} badgeVariant={messageBadge} members={members} agents={mentionAgents}
-                  onMention={onMention} mentionName={message.authorId && group.members.includes(message.authorId) ? agents[message.authorId]?.name : undefined} />
+                <ChatMessage
+                  message={message}
+                  quotedMessage={message.quoteId ? messagesById.get(message.quoteId) : undefined}
+                  model={messageModel}
+                  badgeVariant={messageBadge}
+                  highlighted={isHighlighted}
+                  members={members}
+                  agents={mentionAgents}
+                  projectPath={project?.path}
+                  onMention={onMention}
+                  onQuote={onQuote}
+                  onLocateMessage={onLocateMessage}
+                  onPreviewImage={(attachment, url) => setImagePreview({ attachment, url })}
+                  mentionName={message.authorId && group.members.includes(message.authorId) ? agents[message.authorId]?.name : undefined}
+                />
               </Fragment>
             );
           })}
@@ -338,6 +647,37 @@ export function Conversation({ messages, replyProgress, visible = true, onRetry,
         </div>
       </ScrollArea>
       <Composer {...composer} onSend={() => { follow.current = true; return composer.onSend(); }} />
+      <Dialog open={!!imagePreview} onOpenChange={(next) => { if (!next) setImagePreview(null); }}>
+        <DialogContent className="max-w-4xl" aria-describedby={undefined}>
+          {imagePreview && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="truncate text-body font-medium">{imagePreview.attachment.name}</DialogTitle>
+              </DialogHeader>
+              <div className="flex max-h-[75dvh] items-center justify-center overflow-auto rounded-sm bg-muted/50 p-2">
+                <img
+                  src={imagePreview.url}
+                  alt={imagePreview.attachment.name}
+                  className="max-h-[70dvh] max-w-full object-contain"
+                />
+              </div>
+              {imagePreview.attachment.path && (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => { void openPath(imagePreview.attachment.path).catch(() => undefined); }}
+                  >
+                    <ExternalLink className="size-3.5" aria-hidden="true" />
+                    外部打开
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

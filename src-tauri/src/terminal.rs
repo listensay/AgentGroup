@@ -9,29 +9,30 @@ use std::{
 };
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use rusqlite::{OptionalExtension, Transaction};
+#[cfg(test)]
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, ipc::Channel};
 
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const MERGE_CHUNK_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalFrame {
-    sequence: usize,
-    data: Vec<u8>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-    closed: bool,
+    pub(crate) sequence: usize,
+    pub(crate) data: Vec<u8>,
+    pub(crate) cols: Option<u16>,
+    pub(crate) rows: Option<u16>,
+    pub(crate) closed: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalSnapshot {
-    frames: Vec<TerminalFrame>,
-    sequence: usize,
-    closed: bool,
+    pub(crate) frames: Vec<TerminalFrame>,
+    pub(crate) sequence: usize,
+    pub(crate) closed: bool,
 }
 
 struct Output {
@@ -152,7 +153,7 @@ impl Output {
     }
 }
 
-fn compact_frames(frames: impl IntoIterator<Item = TerminalFrame>) -> Vec<TerminalFrame> {
+pub(crate) fn compact_frames(frames: impl IntoIterator<Item = TerminalFrame>) -> Vec<TerminalFrame> {
     let mut compacted: Vec<TerminalFrame> = Vec::new();
     for frame in frames {
         let has_size = frame.cols.is_some() && frame.rows.is_some();
@@ -184,7 +185,8 @@ pub(crate) struct Session {
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     size: Mutex<PtySize>,
-    stopped: AtomicBool,
+    exited: AtomicBool,
+    group_kill_failed: AtomicBool,
 }
 
 impl Session {
@@ -222,7 +224,8 @@ impl Session {
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             size: Mutex::new(size),
-            stopped: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            group_kill_failed: AtomicBool::new(false),
         });
         let reading = session.clone();
         std::thread::spawn(move || {
@@ -370,27 +373,72 @@ impl Session {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
+    pub(crate) fn stop(&self) -> bool {
+        let Ok(mut child) = self.child.lock() else {
+            return false;
+        };
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
         }
-        let mut child = self.child.lock().unwrap();
+        let child_status = child.try_wait();
         #[cfg(unix)]
-        let killed_group = self
-            .master
-            .lock()
-            .unwrap()
-            .process_group_leader()
-            .filter(|&group| group > 0 && group != std::process::id() as i32)
-            // The PTY owns this foreground process group. Include CLI tool
-            // children so they cannot keep working after queue cancellation.
-            .is_some_and(|group| unsafe { libc::kill(-group, libc::SIGKILL) == 0 });
+        let mut killed_child_group = false;
         #[cfg(not(unix))]
-        let killed_group = false;
-        if !matches!(child.try_wait(), Ok(Some(_))) && child.kill().is_err() && !killed_group {
-            return;
+        let killed_child_group = false;
+
+        #[cfg(unix)]
+        {
+            let current_pid = std::process::id() as i32;
+            let foreground_group = match self.master.lock() {
+                Ok(master) => master
+                    .process_group_leader()
+                    .filter(|&group| group > 0 && group != current_pid),
+                Err(_) => {
+                    self.group_kill_failed.store(true, Ordering::SeqCst);
+                    None
+                }
+            };
+            let child_group = if matches!(child_status, Ok(None)) {
+                child
+                    .process_id()
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .filter(|&pid| pid > 0 && pid != current_pid)
+            } else {
+                None
+            };
+            let mut kill_group = |group: i32| {
+                let killed = unsafe { libc::kill(-group, libc::SIGKILL) == 0 };
+                if killed {
+                    if Some(group) == child_group {
+                        killed_child_group = true;
+                    }
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    self.group_kill_failed.store(true, Ordering::SeqCst);
+                }
+            };
+            if let Some(group) = foreground_group {
+                kill_group(group);
+            }
+            if let Some(group) = child_group
+                && Some(group) != foreground_group
+            {
+                kill_group(group);
+            }
         }
-        let _ = child.wait();
+
+        let child_exited = if matches!(child_status, Ok(Some(_))) {
+            true
+        } else if killed_child_group || child.kill().is_ok() {
+            child.wait().is_ok()
+        } else {
+            matches!(child.try_wait(), Ok(Some(_)))
+        };
+
+        let confirmed = child_exited && !self.group_kill_failed.load(Ordering::SeqCst);
+        if confirmed {
+            self.exited.store(true, Ordering::SeqCst);
+        }
+        confirmed
     }
 }
 
@@ -456,22 +504,20 @@ impl Terminals {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct Execution(pub Arc<Session>);
+#[cfg(test)]
 impl Drop for Execution {
     fn drop(&mut self) {
-        self.0.stop();
+        let _ = self.0.stop();
     }
 }
 
+#[cfg(test)]
 pub(crate) fn saved_snapshot(tx: &Transaction, id: i64) -> crate::database::DbResult<Option<TerminalSnapshot>> {
-    let text: Option<String> = tx.query_row(
-        "SELECT snapshot FROM reply_terminals WHERE id=?", [id], |row| row.get(0),
-    ).optional()?;
-    text.map(|text| {
-        let mut snapshot: TerminalSnapshot = serde_json::from_str(&text)?;
-        snapshot.frames = compact_frames(snapshot.frames);
-        Ok(snapshot)
-    }).transpose()
+    crate::terminal_storage::load_raw_snapshot(tx, id)?
+        .map(crate::terminal_storage::decode_snapshot)
+        .transpose()
 }
 
 #[tauri::command]
@@ -500,17 +546,24 @@ pub(crate) async fn attach_reply_terminal(
                 return Ok(Some(session.attach(on_data)));
             }
         }
-        let (saved, available) = app
+        let (raw_saved, available) = app
             .state::<crate::database::Database>()
             .transaction(|tx| {
-                Ok((saved_snapshot(tx, job_id)?, tx.query_row(
+                Ok((crate::terminal_storage::load_raw_snapshot(tx, job_id)?, tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE id=? AND status='running')",
                     [job_id],
                     |r| r.get::<_, bool>(0),
                 )?))
             })
             .map_err(|e| e.to_string())?;
-        if let Some(snapshot) = saved { return Ok(Some(snapshot)); }
+        if let Some(raw) = raw_saved {
+            let snapshot = tauri::async_runtime::spawn_blocking(move || {
+                crate::terminal_storage::decode_snapshot(raw).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            return Ok(Some(snapshot));
+        }
         if !available {
             return Ok(None);
         }

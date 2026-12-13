@@ -1,7 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AgentCatalog, AgentProfile, Group, MemberRole, Message, Project, ReplyActivity, ReplyProgress } from "./chat";
+import type { GitChangeScope, GitFileDiff, ProjectGitOverview } from "./git-changes";
+import type {
+  AgentCatalog,
+  AgentProfile,
+  Collaboration,
+  Group,
+  MemberRole,
+  Message,
+  MessageAttachment,
+  MessageSearchHit,
+  Project,
+  ProjectFileEntry,
+  ReplyActivity,
+  ReplyProgress,
+  StagedAttachment,
+} from "./chat";
 
 interface Workspace {
   agents: AgentCatalog;
@@ -10,6 +25,7 @@ interface Workspace {
   groups: Group[];
   selected: string | null;
   messages: Message[];
+  collaborations: Collaboration[];
   dark: boolean;
   imported: boolean;
 }
@@ -21,8 +37,9 @@ export type Change =
   | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[] }
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
-  | { type: "sendMessage"; groupId: string; text: string }
+  | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
   | { type: "retryJob" | "dismissJob"; id: number }
+  | { type: "cancelCollaboration"; id: number }
   | { type: "setTheme"; dark: boolean };
 
 const oldWorkspaceKey = "agentgroup.workspace.v1";
@@ -32,6 +49,74 @@ async function importLegacyWorkspace() {
   await invoke("import_workspace", { legacy: raw ? JSON.parse(raw) : null });
   if (raw) localStorage.removeItem(oldWorkspaceKey);
   return invoke<Workspace>("get_workspace");
+}
+
+const attachmentUrlCache = new Map<string, Promise<string>>();
+
+export async function saveImageAttachment(file: File): Promise<StagedAttachment> {
+  const buffer = await file.arrayBuffer();
+  return invoke<StagedAttachment>("save_image_attachment", buffer, {
+    headers: {
+      "x-file-name": encodeURIComponent(file.name || "image.png"),
+      "x-mime-type": file.type || "image/png",
+    },
+  });
+}
+
+export async function removeStagedAttachment(storageName: string): Promise<void> {
+  await invoke("remove_staged_attachment", { storageName });
+}
+
+export function readMessageAttachmentUrl(attachment: Pick<MessageAttachment, "id" | "mimeType">): Promise<string> {
+  const cached = attachmentUrlCache.get(attachment.id);
+  if (cached) return cached;
+  const request = invoke<ArrayBuffer>("read_message_attachment", { id: attachment.id })
+    .then((buffer) => URL.createObjectURL(new Blob([buffer], { type: attachment.mimeType || "image/png" })))
+    .catch((error) => {
+      attachmentUrlCache.delete(attachment.id);
+      throw error;
+    });
+  attachmentUrlCache.set(attachment.id, request);
+  return request;
+}
+
+export function searchProjectFiles(projectId: string, query: string, limit = 30): Promise<ProjectFileEntry[]> {
+  return invoke<ProjectFileEntry[]>("search_project_files", { projectId, query, limit });
+}
+
+export function searchWorkspaceMessages(
+  query: string,
+  options?: { groupId?: string; onlyGroup?: boolean; limit?: number },
+): Promise<MessageSearchHit[]> {
+  return invoke<MessageSearchHit[]>("search_messages", {
+    query,
+    groupId: options?.groupId ?? null,
+    onlyGroup: options?.onlyGroup ?? false,
+    limit: options?.limit ?? 30,
+  });
+}
+
+export function getProjectGitChanges(
+  projectId: string,
+  groupId?: string,
+): Promise<ProjectGitOverview> {
+  return invoke<ProjectGitOverview>("get_project_git_changes", {
+    projectId,
+    groupId: groupId ?? null,
+  });
+}
+
+export function getProjectGitDiff(
+  projectId: string,
+  path: string,
+  options?: { groupId?: string; scope?: GitChangeScope },
+): Promise<GitFileDiff> {
+  return invoke<GitFileDiff>("get_project_git_diff", {
+    projectId,
+    path,
+    groupId: options?.groupId ?? null,
+    scope: options?.scope ?? "all",
+  });
 }
 
 export function useWorkspace() {
@@ -140,5 +225,5 @@ export function useWorkspace() {
     });
   }
 
-  return { workspace, change, setDraft, reload, replyProgress, error, clearError: () => setError("") };
+  return { workspace, change, setDraft, reload, replyProgress, error, reportError: setError, clearError: () => setError("") };
 }
