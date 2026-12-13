@@ -132,6 +132,7 @@
   --color-specimen-purple: var(--specimen-purple);
   --color-specimen-purple-border: var(--specimen-purple-border);
   --color-chat-foreground: var(--chat-foreground);
+  --color-chat-link: var(--chat-link);
   --color-chat-muted: var(--chat-muted);
   --color-chat-code-bg: var(--chat-code-bg);
 }
@@ -202,6 +203,7 @@
   --specimen-purple: var(--color-lavender-veil);
   --specimen-purple-border: var(--color-amethyst);
   --chat-foreground: var(--foreground);
+  --chat-link: var(--color-blue-600);
   --chat-muted: var(--muted-foreground);
   --chat-code-bg: #f4effa;
 }
@@ -253,6 +255,7 @@
   --specimen-purple: #352a4c;
   --specimen-purple-border: #b39be0;
   --chat-foreground: var(--foreground);
+  --chat-link: var(--color-blue-400);
   --chat-muted: var(--muted-foreground);
   --chat-code-bg: #1f192d;
 }
@@ -294,6 +297,7 @@
     --ring: #a3a3a3;
     --separator: #e5e5e5;
     --chat-foreground: var(--foreground);
+    --chat-link: var(--color-blue-600);
     --chat-muted: var(--muted-foreground);
     --chat-code-bg: #f5f5f5;
     --specimen-pink: var(--color-rose-quartz);

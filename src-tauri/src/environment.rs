@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -53,15 +53,136 @@ struct ClaudeSettings {
     env: Option<BTreeMap<String, String>>,
 }
 
-// Apps launched from the desktop may not inherit paths set by the user's shell.
 #[cfg(unix)]
-async fn login_shell_path() -> Option<std::ffi::OsString> {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+const ENV_START: &[u8] = b"\0__AGENTGROUP_ENV_START__\0";
+#[cfg(unix)]
+const ENV_END: &[u8] = b"\0__AGENTGROUP_ENV_END__\0";
+#[cfg(unix)]
+const ENV_NL_START: &[u8] = b"\0__AGENTGROUP_ENV_NL_START__\0";
+#[cfg(unix)]
+const ENV_NL_END: &[u8] = b"\0__AGENTGROUP_ENV_NL_END__\0";
+#[cfg(unix)]
+const SHELL_ENV_SCRIPT: &str = r#"exec /bin/sh -c 'printf "\000__AGENTGROUP_ENV_START__\000"; if env -0 2>/dev/null; then printf "\000__AGENTGROUP_ENV_END__\000"; else printf "\000__AGENTGROUP_ENV_NL_START__\000"; env; printf "\000__AGENTGROUP_ENV_NL_END__\000"; fi'"#;
 
+#[cfg(unix)]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(unix)]
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+#[cfg(unix)]
+fn parse_login_shell_env(stdout: &[u8]) -> Option<BTreeMap<OsString, OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if let Some(start) = rfind_subslice(stdout, ENV_START) {
+        let body = &stdout[start + ENV_START.len()..];
+        if let Some(end) = find_subslice(body, ENV_END) {
+            let mut vars = BTreeMap::new();
+            for entry in body[..end].split(|&byte| byte == 0) {
+                if let Some(eq) = entry.iter().position(|&byte| byte == b'=') {
+                    let key = &entry[..eq];
+                    let value = &entry[eq + 1..];
+                    if !key.is_empty() {
+                        vars.insert(
+                            OsStr::from_bytes(key).to_owned(),
+                            OsStr::from_bytes(value).to_owned(),
+                        );
+                    }
+                }
+            }
+            return (!vars.is_empty()).then_some(vars);
+        }
+    }
+
+    if let Some(start) = rfind_subslice(stdout, ENV_NL_START) {
+        let body = &stdout[start + ENV_NL_START.len()..];
+        if let Some(end) = find_subslice(body, ENV_NL_END) {
+            let mut vars = BTreeMap::new();
+            for line in body[..end].split(|&byte| byte == b'\n') {
+                if let Some(eq) = line.iter().position(|&byte| byte == b'=') {
+                    let key = &line[..eq];
+                    let value = &line[eq + 1..];
+                    if !key.is_empty()
+                        && key
+                            .iter()
+                            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    {
+                        vars.insert(
+                            OsStr::from_bytes(key).to_owned(),
+                            OsStr::from_bytes(value).to_owned(),
+                        );
+                    }
+                }
+            }
+            return (!vars.is_empty()).then_some(vars);
+        }
+    }
+
+    None
+}
+
+#[cfg(unix)]
+fn should_inherit_shell_env(key: &OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    if name.is_empty() || name.starts_with("BASH_FUNC_") {
+        return false;
+    }
+    !matches!(
+        name,
+        "PATH"
+            | "_"
+            | "SHLVL"
+            | "PWD"
+            | "OLDPWD"
+            | "HOME"
+            | "USERPROFILE"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_STATE_HOME"
+            | "XDG_CACHE_HOME"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "CODEX_HOME"
+            | "CLAUDE_CONFIG_DIR"
+            | "CLAUDECODE"
+            | "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+            | "CLAUDE_CODE_PLUGIN_CACHE_DIR"
+            | "CODEX_THREAD_ID"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "TERM"
+            | "COLORTERM"
+            | "CLICOLOR"
+            | "NO_COLOR"
+            | "LINES"
+            | "COLUMNS"
+            | "PS1"
+            | "PS2"
+            | "PS3"
+            | "PS4"
+            | "PROMPT"
+            | "RPROMPT"
+    )
+}
+
+// Apps launched from the desktop may not inherit paths or proxy/auth variables set by the user's shell.
+#[cfg(unix)]
+async fn login_shell_env() -> Option<BTreeMap<OsString, OsString>> {
     let shell = env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let mut command = Command::new(shell);
     command
-        .args(["-ilc", r#"exec /bin/sh -c 'printf "\000%s\000" "$PATH"'"#])
+        .args(["-ilc", SHELL_ENV_SCRIPT])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -72,13 +193,12 @@ async fn login_shell_path() -> Option<std::ffi::OsString> {
     if !output.status.success() {
         return None;
     }
-    // Ignore startup banners and preserve non-UTF-8 path entries.
-    let path = output.stdout.rsplit(|&byte| byte == 0).nth(1)?;
-    (!path.is_empty()).then(|| OsStr::from_bytes(path).to_owned())
+    parse_login_shell_env(&output.stdout)
 }
 
 pub(crate) struct CliEnvironment {
     paths: OsString,
+    env: BTreeMap<OsString, OsString>,
     complete: bool,
 }
 
@@ -93,6 +213,7 @@ impl CliEnvironment {
             .ok_or_else(|| format!("未找到 {name} 命令"))?;
         let mut command = Command::new(binary);
         command
+            .envs(&self.env)
             .env("PATH", &self.paths)
             .env("NO_COLOR", "1")
             .kill_on_drop(true);
@@ -100,9 +221,13 @@ impl CliEnvironment {
     }
 }
 
-pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
-    let inherited = env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = env::split_paths(&inherited).collect();
+fn cli_paths(inherited: &OsStr, shell_path: Option<&OsStr>) -> Result<OsString, String> {
+    let mut dirs: Vec<PathBuf> = shell_path
+        .map(env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    dirs.extend(env::split_paths(inherited));
     if let Some(home) = env::home_dir() {
         dirs.push(home.join(".local").join("bin"));
     }
@@ -113,19 +238,35 @@ pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
         dirs.push(PathBuf::from(appdata).join("npm"));
     }
 
+    let mut seen = std::collections::HashSet::new();
+    env::join_paths(
+        dirs.into_iter()
+            .filter(|dir| dir.is_absolute() && seen.insert(dir.clone())),
+    )
+    .map_err(|err| err.to_string())
+}
+
+pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
+    let inherited = env::var_os("PATH").unwrap_or_default();
+
     #[cfg(unix)]
-    let complete = if let Some(path) = login_shell_path().await {
-        dirs.extend(env::split_paths(&path));
-        true
+    let (shell_env, shell_path, complete) = if let Some(mut vars) = login_shell_env().await {
+        let shell_path = vars.remove(OsStr::new("PATH"));
+        vars.retain(|key, _| should_inherit_shell_env(key) && env::var_os(key).is_none());
+        (vars, shell_path, true)
     } else {
-        false
+        (BTreeMap::new(), None, false)
     };
     #[cfg(not(unix))]
-    let complete = !inherited.is_empty();
+    let (shell_env, shell_path, complete): (_, Option<OsString>, _) =
+        (BTreeMap::new(), None, !inherited.is_empty());
 
-    let paths = env::join_paths(dirs.into_iter().filter(|dir| dir.is_absolute()))
-        .map_err(|err| err.to_string())?;
-    Ok(CliEnvironment { paths, complete })
+    let paths = cli_paths(&inherited, shell_path.as_deref())?;
+    Ok(CliEnvironment {
+        paths,
+        env: shell_env,
+        complete,
+    })
 }
 
 #[tauri::command]
@@ -372,4 +513,186 @@ fn add_model(models: &mut Vec<CliModel>, id: &str, name: &str) {
         id: id.to_owned(),
         name: name.to_owned(),
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn commands_and_child_tools_prefer_the_login_shell_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let shell_bin = root.path().join("shell bin");
+        let inherited_bin = root.path().join("inherited bin");
+        std::fs::create_dir(&shell_bin).unwrap();
+        std::fs::create_dir(&inherited_bin).unwrap();
+        for (dir, version) in [(&shell_bin, "shell"), (&inherited_bin, "inherited")] {
+            let tool = dir.join("agentgroup-test-tool");
+            std::fs::write(&tool, format!("#!/bin/sh\nprintf '{version}'\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inherited = env::join_paths([inherited_bin.as_path(), Path::new("/bin")]).unwrap();
+        let shell_path = env::join_paths([shell_bin.as_path(), inherited_bin.as_path()]).unwrap();
+        let mut cli_env = CliEnvironment {
+            paths: cli_paths(&inherited, Some(&shell_path)).unwrap(),
+            env: BTreeMap::new(),
+            complete: true,
+        };
+
+        let output = cli_env.command("agentgroup-test-tool").unwrap().output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"shell");
+        let output = cli_env.command("sh").unwrap()
+            .args(["-c", "agentgroup-test-tool"])
+            .output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"shell");
+
+        cli_env.paths = cli_paths(&inherited, None).unwrap();
+        let output = cli_env.command("agentgroup-test-tool").unwrap().output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"inherited");
+    }
+
+    #[test]
+    fn parses_nul_delimited_login_shell_env_and_ignores_banners() {
+        let mut stdout = b"Welcome to zsh!\nbanner=ignored\n".to_vec();
+        stdout.extend_from_slice(ENV_START);
+        stdout.extend_from_slice(
+            b"PATH=/opt/bin:/usr/bin\0NO_PROXY=127.0.0.1,localhost\0MULTILINE=line1\nline2=kept\0EMPTY=\0",
+        );
+        stdout.extend_from_slice(ENV_END);
+        stdout.extend_from_slice(b"trailing noise");
+
+        let parsed = parse_login_shell_env(&stdout).expect("expected parsed env");
+        assert_eq!(
+            parsed.get(OsStr::new("PATH")),
+            Some(&OsString::from("/opt/bin:/usr/bin"))
+        );
+        assert_eq!(
+            parsed.get(OsStr::new("NO_PROXY")),
+            Some(&OsString::from("127.0.0.1,localhost"))
+        );
+        assert_eq!(
+            parsed.get(OsStr::new("MULTILINE")),
+            Some(&OsString::from("line1\nline2=kept"))
+        );
+        assert_eq!(parsed.get(OsStr::new("EMPTY")), Some(&OsString::from("")));
+        assert!(!parsed.contains_key(OsStr::new("banner")));
+    }
+
+    #[test]
+    fn falls_back_to_newline_delimited_env_when_nul_mode_fails() {
+        let mut stdout = b"banner\n".to_vec();
+        stdout.extend_from_slice(ENV_START);
+        stdout.extend_from_slice(ENV_NL_START);
+        stdout.extend_from_slice(
+            b"PATH=/usr/local/bin\nNO_PROXY=127.0.0.1,localhost\nnot a valid key=ignored\nHTTP_PROXY=http://127.0.0.1:7890\n",
+        );
+        stdout.extend_from_slice(ENV_NL_END);
+
+        let parsed = parse_login_shell_env(&stdout).expect("expected fallback parsed env");
+        assert_eq!(
+            parsed.get(OsStr::new("PATH")),
+            Some(&OsString::from("/usr/local/bin"))
+        );
+        assert_eq!(
+            parsed.get(OsStr::new("NO_PROXY")),
+            Some(&OsString::from("127.0.0.1,localhost"))
+        );
+        assert_eq!(
+            parsed.get(OsStr::new("HTTP_PROXY")),
+            Some(&OsString::from("http://127.0.0.1:7890"))
+        );
+        assert!(!parsed.contains_key(OsStr::new("not a valid key")));
+    }
+
+    #[test]
+    fn inherits_proxy_and_provider_vars_without_clobbering_workbench_or_shell_internals() {
+        for key in [
+            "NO_PROXY",
+            "no_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                should_inherit_shell_env(OsStr::new(key)),
+                "{key} should be inherited"
+            );
+        }
+        for key in [
+            "PATH",
+            "HOME",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "PWD",
+            "SHLVL",
+            "_",
+            "TERM",
+            "NO_COLOR",
+            "ZDOTDIR",
+            "BASH_FUNC_foo%%",
+        ] {
+            assert!(
+                !should_inherit_shell_env(OsStr::new(key)),
+                "{key} should be excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn command_preserves_inherited_shell_env_alongside_workbench_isolation() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let bench = Workbench::open(root.path().join("codex"), "codex").unwrap();
+        let control = session_directory().unwrap();
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert(
+            OsString::from("NO_PROXY"),
+            OsString::from("127.0.0.1,localhost"),
+        );
+        let cli_env = CliEnvironment {
+            paths: OsString::from("/bin:/usr/bin"),
+            env: env_vars,
+            complete: true,
+        };
+
+        let mut command = cli_env.command("sh").unwrap();
+        bench
+            .for_task(&mut command, &project, control.path())
+            .unwrap();
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.iter().any(|(key, value)| {
+            *key == OsStr::new("NO_PROXY") && *value == Some(OsStr::new("127.0.0.1,localhost"))
+        }));
+        assert!(envs.iter().any(|(key, value)| {
+            *key == OsStr::new("CODEX_HOME") && *value == Some(bench.config_dir.as_os_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn shell_env_script_round_trips_exported_variables() {
+        let output = Command::new("/bin/sh")
+            .args(["-c", SHELL_ENV_SCRIPT])
+            .env("AGENTGROUP_TEST_NO_PROXY", "127.0.0.1,localhost")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let parsed = parse_login_shell_env(&output.stdout).expect("expected parsed env");
+        assert_eq!(
+            parsed.get(OsStr::new("AGENTGROUP_TEST_NO_PROXY")),
+            Some(&OsString::from("127.0.0.1,localhost"))
+        );
+    }
 }

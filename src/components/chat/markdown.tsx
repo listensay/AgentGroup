@@ -1,5 +1,5 @@
 import { Fragment, useState, type ReactNode } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy } from "lucide-react";
 
 import type { AgentCatalog, AgentId } from "@/lib/chat";
@@ -300,12 +300,28 @@ function parseBlocks(source: string): Block[] {
   return blocks;
 }
 
-function safeHref(raw: string): string | null {
+interface LinkTarget {
+  href: string;
+  path?: string;
+}
+
+function safeLinkTarget(raw: string): LinkTarget | null {
   const cleaned = raw.trim().replace(/^<(.+)>$/, "$1");
+  if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) return null;
   try {
+    const windowsPath = /^[A-Za-z]:[\\/]/.test(cleaned);
+    if (windowsPath || /^\/(?!\/)/.test(cleaned)) {
+      const normalized = windowsPath ? `/${cleaned.replaceAll("\\", "/")}` : cleaned;
+      const encoded = normalized.split("/").map(encodeURIComponent).join("/").replace(/^\/([A-Za-z])%3A\//, "/$1:/");
+      return { href: `file://${encoded}`, path: cleaned };
+    }
     const parsed = new URL(cleaned);
     if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
-      return parsed.href;
+      return { href: parsed.href };
+    }
+    if (parsed.protocol === "file:" && (!parsed.hostname || parsed.hostname === "localhost")) {
+      const path = decodeURIComponent(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
+      if (path && !/[\u0000-\u001f\u007f]/.test(path)) return { href: parsed.href, path };
     }
   } catch {
     return null;
@@ -438,21 +454,31 @@ function findDelimitedClose(text: string, start: number, marker: string, checkWo
   return -1;
 }
 
-function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+function ExternalLink({ href, path, children }: LinkTarget & { children: ReactNode }) {
+  const [error, setError] = useState(false);
   return (
-    <a
-      href={href}
-      rel="noreferrer noopener"
-      className="font-medium text-foreground underline decoration-foreground/50 underline-offset-4 transition-colors hover:decoration-foreground focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
-      onClick={(event) => {
-        event.preventDefault();
-        void openUrl(href).catch(() => {
-          window.open(href, "_blank", "noopener,noreferrer");
-        });
-      }}
-    >
-      {children}
-    </a>
+    <>
+      <a
+        href={href}
+        title={path}
+        rel="noreferrer noopener"
+        className="font-medium text-chat-link underline decoration-chat-link/50 underline-offset-4 transition-colors hover:decoration-chat-link focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+        onClick={(event) => {
+          event.preventDefault();
+          setError(false);
+          if (path !== undefined) {
+            void openPath(path).catch(() => setError(true));
+            return;
+          }
+          void openUrl(href).catch(() => {
+            window.open(href, "_blank", "noopener,noreferrer");
+          });
+        }}
+      >
+        {children}
+      </a>
+      {error && <span role="alert" className="ml-2 text-destructive">无法打开文件</span>}
+    </>
   );
 }
 
@@ -507,13 +533,13 @@ function parseInline(text: string, keyPrefix: string): ReactNode[] {
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
         const dest = findLinkDestinationEnd(text, closeBracket + 1);
         if (dest) {
-          const href = safeHref(dest.url);
-          if (href) {
+          const target = safeLinkTarget(dest.url);
+          if (target) {
             flushBuffer();
             const label = text.slice(index + 1, closeBracket);
             const key = `${keyPrefix}-a-${tokenKey++}`;
             nodes.push(
-              <ExternalLink key={key} href={href}>
+              <ExternalLink key={key} {...target}>
                 {parseInline(label, key)}
               </ExternalLink>,
             );
@@ -529,11 +555,11 @@ function parseInline(text: string, keyPrefix: string): ReactNode[] {
       if (closeAngle !== -1) {
         const candidate = text.slice(index + 1, closeAngle);
         if (!/\s/.test(candidate)) {
-          const href = safeHref(candidate);
-          if (href) {
+          const target = safeLinkTarget(candidate);
+          if (target) {
             flushBuffer();
             nodes.push(
-              <ExternalLink key={`${keyPrefix}-auto-${tokenKey++}`} href={href}>
+              <ExternalLink key={`${keyPrefix}-auto-${tokenKey++}`} {...target}>
                 {candidate}
               </ExternalLink>,
             );
@@ -549,11 +575,11 @@ function parseInline(text: string, keyPrefix: string): ReactNode[] {
       const match = rest.match(/^https?:\/\/[^\s<>]+/);
       if (match) {
         const trimmedUrl = trimTrailingUrlPunctuation(match[0]);
-        const href = safeHref(trimmedUrl);
-        if (href) {
+        const target = safeLinkTarget(trimmedUrl);
+        if (target) {
           flushBuffer();
           nodes.push(
-            <ExternalLink key={`${keyPrefix}-url-${tokenKey++}`} href={href}>
+            <ExternalLink key={`${keyPrefix}-url-${tokenKey++}`} {...target}>
               {trimmedUrl}
             </ExternalLink>,
           );

@@ -1,5 +1,7 @@
 use std::{
+    collections::HashSet,
     env, fs,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -74,6 +76,39 @@ fn provider_config() -> DbResult<toml::Table> {
         }
     }
     Ok(config)
+}
+
+fn local_tool_environment(home: &Path) -> toml::Table {
+    let mut vars = toml::Table::new();
+    vars.insert("HOME".into(), home.to_string_lossy().into_owned().into());
+    vars.insert(
+        "USERPROFILE".into(),
+        env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.to_owned())
+            .to_string_lossy()
+            .into_owned()
+            .into(),
+    );
+    for (key, fallback) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let path = env::var_os(key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(fallback));
+        vars.insert(key.into(), path.to_string_lossy().into_owned().into());
+    }
+    #[cfg(windows)]
+    for (key, fallback) in [("APPDATA", "AppData/Roaming"), ("LOCALAPPDATA", "AppData/Local")] {
+        let path = env::var_os(key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(fallback));
+        vars.insert(key.into(), path.to_string_lossy().into_owned().into());
+    }
+    vars
 }
 
 impl Workbench {
@@ -200,6 +235,14 @@ impl Workbench {
         // Trust this invocation's project without replacing member settings.
         let key = toml::Value::String(project.to_string_lossy().into_owned());
         command.arg("-c").arg(format!("projects.{key}.trust_level=\"trusted\""));
+        // Keep CLI sessions and skills in the member profile, while project
+        // commands use the host's Git configuration and tool directories.
+        let home = env::home_dir().ok_or("无法读取本机用户目录")?;
+        let tool_env = toml::Value::Table(local_tool_environment(&home));
+        command
+            .args(["-c", "allow_login_shell=false"])
+            .arg("-c")
+            .arg(format!("shell_environment_policy.set={tool_env}"));
         command
             .args(["--dangerously-bypass-approvals-and-sandbox", "--add-dir"])
             .arg(project);
@@ -216,8 +259,16 @@ impl Workbench {
         let hooks: serde_json::Map<String, Value> = ["Stop", "StopFailure", "Interrupt"].into_iter()
             .map(|event| (event.into(), json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}])))
             .collect();
+        let existing: HashSet<OsString> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|_| key.to_os_string()))
+            .collect();
+        let provider_env = crate::environment::claude_provider_env()?
+            .into_iter()
+            .filter(|(key, _)| !existing.contains(OsStr::new(key)));
         command
-            .envs(crate::environment::claude_provider_env()?)
+            .envs(provider_env)
             .arg("--mcp-config")
             .arg(&self.mcp)
             .args(["--dangerously-skip-permissions", "--add-dir"])
@@ -418,7 +469,13 @@ mod tests {
                 for pair in args.windows(2).filter(|pair| pair[0] == "-c") {
                     let config: toml::Table = toml::from_str(&pair[1]).unwrap();
                     assert_eq!(config.len(), 1);
-                    assert!(config.contains_key("projects"));
+                    if config.contains_key("allow_login_shell") {
+                        assert_eq!(config["allow_login_shell"].as_bool(), Some(false));
+                    } else if config.contains_key("shell_environment_policy") {
+                        assert_eq!(config["shell_environment_policy"]["set"]["HOME"].as_str(), env::home_dir().unwrap().to_str());
+                    } else {
+                        assert!(config.contains_key("projects"));
+                    }
                 }
             } else {
                 assert!(args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
@@ -459,6 +516,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_tools_read_local_git_config_with_a_separate_member_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("local home");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join(".gitconfig"), "[user]\nname = agentgroup-local-user\n").unwrap();
+        let bench = Workbench::open(root.path().join("member"), "codex").unwrap();
+        let mut command = Command::new("git");
+        bench.configure(&mut command, root.path());
+        let tool_env = local_tool_environment(&host);
+        command.envs(tool_env.iter().map(|(key, value)| (key, value.as_str().unwrap())));
+        command.env_remove("GIT_CONFIG_GLOBAL");
+        command.args(["config", "--global", "--get", "user.name"]);
+        let output = command.output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"agentgroup-local-user\n");
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "CODEX_HOME" && value == Some(bench.config_dir.as_os_str())
+        }));
+        assert!(!bench.home.join(".gitconfig").exists());
     }
 
     #[cfg(unix)]

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Square } from "lucide-react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -36,7 +38,9 @@ function concatChunks(chunks: number[][]): Uint8Array {
   return merged;
 }
 
-export function ReplyTerminal({ jobId, active, label }: { jobId: number; active: boolean; label: string }) {
+export function ReplyTerminal({ jobId, active, label, actionsContainer }: {
+  jobId: number; active: boolean; label: string; actionsContainer: HTMLDivElement | null;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const activeRef = useRef(active);
@@ -273,16 +277,23 @@ export function ReplyTerminal({ jobId, active, label }: { jobId: number; active:
 
   return (
     <div aria-live="off" className={unavailable ? "hidden" : "w-full min-w-0"}>
+      {actionsContainer && active && !closed && !unavailable && createPortal(
+        <Button type="button" size="icon-sm" variant="outline"
+          className="size-3.5 rounded-full border-current text-chat-muted hover:text-chat-foreground"
+          aria-label="停止执行" title="停止执行" disabled={!connected || stopping} onClick={() => void stop()}>
+          <Square aria-hidden="true" className="size-1.5 fill-current" />
+        </Button>,
+        actionsContainer,
+      )}
       <div className="relative overflow-hidden rounded-cards border border-separator bg-[#211b30] p-3">
         <div ref={host} inert={!connected} className="h-[min(26rem,55dvh)] min-h-60 w-full min-w-0" />
         {!connected && !error && <div className="absolute inset-0 grid place-items-center bg-[#211b30] text-[#f3ecf7]">
           <Marker role="status" className="w-fit text-sm text-inherit"><MarkerIcon><Spinner aria-hidden="true" /></MarkerIcon><MarkerContent>连接终端</MarkerContent></Marker>
         </div>}
       </div>
-      {(error || active && !closed) && <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
+      {error && <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
         {error && <p role="alert" className="min-w-0 flex-1 text-sm wrap-anywhere text-destructive">{error}</p>}
         {error && active && <Button type="button" size="sm" variant="outline" onClick={() => setAttempt((current) => current + 1)}>重连</Button>}
-        {active && !closed && <Button type="button" size="sm" variant="outline" disabled={!connected || stopping} onClick={() => void stop()}>停止执行</Button>}
       </div>}
     </div>
   );

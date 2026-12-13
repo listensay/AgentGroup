@@ -51,8 +51,8 @@ export function MentionText({ text, members, agents, editing = false }: {
     nodes.push(
       <span key={range.start} data-mention={range.id}
         className={editing
-          ? "rounded-tags bg-accent text-foreground outline outline-1 outline-separator outline-offset-1"
-          : "inline rounded-tags border border-separator bg-accent px-1 py-0.5 [font-size:inherit] [line-height:inherit] text-foreground box-decoration-clone"}>
+          ? "rounded-tags bg-blue-600 text-white outline outline-1 outline-blue-600 outline-offset-1"
+          : "inline rounded-tags border border-blue-600 bg-blue-600 px-1 py-0.5 [font-size:inherit] [line-height:inherit] text-white box-decoration-clone"}>
         {text.slice(range.start, range.end)}
       </span>,
     );

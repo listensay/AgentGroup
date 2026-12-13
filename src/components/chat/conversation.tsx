@@ -121,6 +121,7 @@ function resolveRoleBadge(
 
 function TerminalPanel({ jobId, active, label }: { jobId: number; active: boolean; label: string }) {
   const [open, setOpen] = useState(active);
+  const [actionsContainer, setActionsContainer] = useState<HTMLDivElement | null>(null);
   useEffect(() => { setOpen(active); }, [active]);
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="group/terminal mt-1 mb-2.5 w-full min-w-0">
@@ -135,12 +136,10 @@ function TerminalPanel({ jobId, active, label }: { jobId: number; active: boolea
             <ChevronRight aria-hidden="true" className="size-4 shrink-0 transition-transform duration-150 group-data-[state=open]/terminal:rotate-90" />
           </button>
         </CollapsibleTrigger>
-        {active && (
-          <div className="w-fit"><LoadingMarker>执行中</LoadingMarker></div>
-        )}
+        <div ref={setActionsContainer} className="flex items-center" />
       </div>
       <CollapsibleContent forceMount={active || undefined} className="mt-2.5 data-[state=closed]:hidden">
-        <Suspense fallback={<LoadingMarker>加载终端</LoadingMarker>}><ReplyTerminal jobId={jobId} active={active} label={label} /></Suspense>
+        <Suspense fallback={<LoadingMarker>加载终端</LoadingMarker>}><ReplyTerminal jobId={jobId} active={active} label={label} actionsContainer={actionsContainer} /></Suspense>
       </CollapsibleContent>
     </Collapsible>
   );
