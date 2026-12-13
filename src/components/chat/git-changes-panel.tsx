@@ -18,7 +18,6 @@ import type { Project } from "@/lib/chat";
 import {
   filterGitFilesByScope,
   gitStatusMeta,
-  parseUnifiedDiff,
   splitGitPath,
   summarizeGitFiles,
   type GitChangeScope,
@@ -28,6 +27,7 @@ import {
 } from "@/lib/git-changes";
 import { cn } from "@/lib/utils";
 import { getProjectGitChanges, getProjectGitDiff } from "@/lib/workspace";
+import { highlightDiff } from "./git-diff-code";
 
 const MAX_VISIBLE_FILES = 3;
 
@@ -47,7 +47,7 @@ function DiffCodeView({
   loading: boolean;
   error: string;
 }) {
-  const lines = useMemo(() => (diff ? parseUnifiedDiff(diff.diff) : []), [diff]);
+  const lines = useMemo(() => (diff ? highlightDiff(diff) : []), [diff]);
 
   if (loading) {
     return (
@@ -74,13 +74,13 @@ function DiffCodeView({
 
   return (
     <div className="select-text">
-      <div className="min-w-max font-mono text-[13px] leading-6">
+      <div className="min-w-max font-mono text-[14px] leading-6">
         {lines.map((line, index) => {
           if (line.kind === "hunk") {
             return (
               <div
                 key={index}
-                className="border-y border-separator/60 bg-specimen-blue/45 px-2.5 py-0.5 text-specimen-blue-border first:border-t-0"
+                className="bg-[#f3f3f3] px-3 py-0.5 text-[12px] text-muted-foreground"
               >
                 {line.text}
               </div>
@@ -88,40 +88,24 @@ function DiffCodeView({
           }
           const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
           return (
-            <div
-              key={index}
-              className={cn(
-                "grid grid-cols-[auto_auto_1fr] items-baseline",
-                line.kind === "add" && "bg-specimen-green/65 text-foreground",
-                line.kind === "del" && "bg-destructive/10 text-foreground",
-                line.kind === "context" && "text-foreground/85",
-              )}
-            >
+            <div key={index} className="git-diff-line" data-kind={line.kind}>
               <span
                 aria-hidden="true"
-                className="w-9 shrink-0 select-none pr-1.5 text-right text-muted-foreground/80 tabular-nums"
+                className="w-10 select-none pr-1.5 text-right text-[12px] tabular-nums"
               >
                 {line.oldLine ?? ""}
               </span>
               <span
                 aria-hidden="true"
-                className="w-9 shrink-0 select-none border-r border-separator/50 pr-1.5 text-right text-muted-foreground/80 tabular-nums"
+                className="w-10 select-none border-r border-separator/70 pr-1.5 text-right text-[12px] tabular-nums"
               >
                 {line.newLine ?? ""}
               </span>
               <span className="whitespace-pre px-2">
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "mr-1 inline-block w-2.5 select-none font-semibold",
-                    line.kind === "add" && "text-specimen-green-border",
-                    line.kind === "del" && "text-destructive",
-                    line.kind === "context" && "text-muted-foreground/50",
-                  )}
-                >
+                <span aria-hidden="true" className="mr-1 inline-block w-2.5 select-none font-semibold">
                   {prefix}
                 </span>
-                {line.text}
+                <span className="text-[#535960]">{line.content}</span>
               </span>
             </div>
           );
@@ -524,7 +508,7 @@ export function GitChangesPanel({
 
       <Dialog open={diffOpen && !!selectedFile} onOpenChange={handleDiffOpenChange}>
         <DialogContent
-          className="w-[min(94vw,1080px)] max-w-5xl p-0 sm:p-0"
+          className="git-review w-[min(94vw,1080px)] max-w-5xl p-0 sm:p-0"
           bodyClassName="gap-0 overflow-hidden"
           aria-describedby={undefined}
           onCloseAutoFocus={(event) => {
@@ -601,7 +585,7 @@ export function GitChangesPanel({
                 {scopedFiles.length > 1 && (
                   <aside
                     aria-label="变更文件"
-                    className="w-60 shrink-0 overflow-y-auto border-r border-separator bg-secondary/25 p-2 max-md:hidden"
+                    className="w-60 shrink-0 overflow-y-auto border-r border-separator bg-background p-2 max-md:hidden"
                   >
                     <ul className="space-y-0.5">
                       {scopedFiles.map((file) => {

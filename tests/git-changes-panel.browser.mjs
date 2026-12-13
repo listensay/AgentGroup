@@ -78,6 +78,33 @@ test("one click opens the corresponding Diff without an inline preview and closi
   await dialog.waitFor({ state: "detached" });
 });
 
+test("深色主题下评审两栏保持白底，语法与行内高亮保留代码原文", async (context) => {
+  const { page, files, dialog } = await openChat(context);
+  const before = '  const title = "<old>";';
+  const after = '  const title = "<new>";';
+  await page.evaluate((diff) => {
+    document.documentElement.classList.add("dark");
+    const desktop = window.__TAURI_INTERNALS__;
+    const invoke = desktop.invoke;
+    desktop.invoke = async (command, args) => command === "get_project_git_diff"
+      ? { path: args.path, diff }
+      : invoke(command, args);
+  }, `@@ -1 +1 @@\n-${before}\n+${after}`);
+  await files.first().click();
+  const added = dialog.locator('[data-kind="add"]');
+  const removed = dialog.locator('[data-kind="del"]');
+  await added.waitFor();
+  const backgrounds = await dialog.locator('aside[aria-label="变更文件"]').evaluate((aside) =>
+    [aside, aside.nextElementSibling].map((element) => getComputedStyle(element).backgroundColor));
+  assert.deepEqual(backgrounds, ["rgb(255, 255, 255)", "rgb(255, 255, 255)"]);
+  assert.equal(await removed.locator("mark").textContent(), "<old>");
+  assert.equal(await added.locator("mark").textContent(), "<new>");
+  assert.equal(await removed.locator("span.whitespace-pre").textContent(), `-${before}`);
+  assert.equal(await added.locator("span.whitespace-pre").textContent(), `+${after}`);
+  const color = (element) => getComputedStyle(element).color;
+  assert.notEqual(await added.getByText("const", { exact: true }).evaluate(color), await added.getByText("title", { exact: true }).evaluate(color));
+});
+
 test("switching files clears open errors, copies the selected Diff and references its path in the draft", async (context) => {
   const { page, files, dialog } = await openChat(context);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);

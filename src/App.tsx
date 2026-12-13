@@ -13,7 +13,7 @@ import { SettingsPage } from "@/components/settings-page";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { formatFileRef, isMentionStart, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
+import { formatFileRef, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
 import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
 import { useUpdates } from "@/lib/updates";
@@ -328,12 +328,12 @@ function App() {
     }
   }
 
-  function mention(id: AgentId, range?: { start: number; end: number }) {
+  function mention(id: AgentId) {
     const field = composerRef.current;
     if (!field || !group?.members.includes(id)) return;
-    const before = draft.slice(0, range?.start ?? field.selectionStart);
-    const after = draft.slice(range?.end ?? field.selectionEnd);
-    const needsSpace = range ? !isMentionStart(draft, range.start) : /\S$/.test(before);
+    const before = draft.slice(0, field.selectionStart);
+    const after = draft.slice(field.selectionEnd);
+    const needsSpace = /\S$/.test(before);
     const prefix = `${before}${needsSpace ? " " : ""}@${agents[id].name} `;
     setDraft(prefix + after.replace(/^ /, ""));
     requestAnimationFrame(() => {

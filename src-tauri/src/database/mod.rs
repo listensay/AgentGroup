@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn new_groups_use_requirement_until_named_and_only_queue_planner() {
+    fn new_groups_include_custom_bots_and_only_queue_planner_by_default() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path()).unwrap();
         database
@@ -466,6 +466,10 @@ mod tests {
                 tx.execute(
                     "INSERT INTO projects(id,name,path) VALUES ('project','Project',?)",
                     [directory.path().to_str().unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO agents(id,name,role,cli) VALUES ('custom','文案','文案撰写','codex')",
+                    [],
                 )?;
                 apply_change(
                     tx,
@@ -480,7 +484,7 @@ mod tests {
                 let workspace = snapshot(tx, database.data_dir())?;
                 assert_eq!(
                     workspace.groups[0].members,
-                    ["planner", "artist", "programmer", "tester"]
+                    ["planner", "artist", "programmer", "tester", "custom"]
                 );
                 assert_eq!(workspace.groups[0].name, "修改首页文字");
                 assert_eq!(workspace.groups[0].topic, "修改首页文字");
@@ -493,6 +497,36 @@ mod tests {
                     })?,
                     "修改首页文字"
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn first_message_only_addresses_selected_bots() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO projects(id,name,path) VALUES ('project','Project',?)",
+                    [directory.path().to_str().unwrap()],
+                )?;
+                apply_change(
+                    tx,
+                    Change::SaveGroup {
+                        id: None,
+                        project_id: "project".into(),
+                        name: String::new(),
+                        topic: "@美术 @程序 调整首页布局".into(),
+                        members: Some(vec!["planner".into(), "programmer".into()]),
+                    },
+                )?;
+                let workspace = snapshot(tx, database.data_dir())?;
+                let group = &workspace.groups[0];
+                assert_eq!(group.members, ["planner", "programmer"]);
+                assert_eq!(group.jobs.len(), 1);
+                assert_eq!(group.jobs[0].agent_id, "programmer");
                 Ok(())
             })
             .unwrap();

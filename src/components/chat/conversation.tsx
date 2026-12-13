@@ -515,6 +515,7 @@ export function Conversation({
   onRetry,
   onDismissJob,
   onQuote,
+  onMention,
   onLocateMessage,
   ...composer
 }: ComposerProps & JobActions & {
@@ -523,9 +524,10 @@ export function Conversation({
   locateTarget?: LocateRequest | null;
   visible?: boolean;
   onQuote: (message: Message) => void;
+  onMention: (id: AgentId) => void;
   onLocateMessage: (id: string) => void;
 }) {
-  const { group, project, agents, draft, onMention } = composer;
+  const { group, project, agents, draft } = composer;
   const logRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const handledLocateNonce = useRef<number | null>(null);

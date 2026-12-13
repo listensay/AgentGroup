@@ -316,22 +316,16 @@ pub(super) fn apply_change_with_dir(
             if let Some(members) = members {
                 set_members(tx, &id, &members)?;
             } else if new {
-                for (position, role) in ROLES.iter().filter(|role| role.id != "assistant").enumerate()
-                {
-                    tx.execute(
-                        "INSERT INTO group_members(group_id,agent_id,position) SELECT ?,id,? FROM agents WHERE id=?",
-                        params![id, position as i64, role.id],
-                    )?;
-                }
-                if group_members(tx, &id)?.is_empty() {
-                    let members = collect_rows(
-                        tx,
-                        "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
-                        [],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    set_members(tx, &id, &members)?;
-                }
+                let mut members = collect_rows(
+                    tx,
+                    "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?;
+                members.sort_by_key(|id| {
+                    ROLES.iter().position(|role| role.id == id).unwrap_or(ROLES.len())
+                });
+                set_members(tx, &id, &members)?;
             }
             if new {
                 tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [&project_id])?;

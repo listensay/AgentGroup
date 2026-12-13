@@ -269,10 +269,14 @@
   }
 
   .chat-conversation {
-    color-scheme: light;
     --text-sm: 0.75rem;
     --text-body-sm: 0.75rem;
     --text-caption: 0.75rem;
+  }
+
+  .chat-conversation,
+  .git-review {
+    color-scheme: light;
     --background: #ffffff;
     --foreground: #171717;
     --card: #ffffff;
@@ -312,6 +316,41 @@
     --specimen-teal-border: var(--color-peacock);
     --specimen-purple: var(--color-lavender-veil);
     --specimen-purple-border: var(--color-amethyst);
+  }
+
+  .git-review {
+    --accent: #eef1f5;
+    --muted-foreground: #60656c;
+    --specimen-green-border: #087638;
+    --destructive: #bc2525;
+  }
+
+  .git-diff-line {
+    display: grid;
+    grid-template-columns: auto auto 1fr;
+    align-items: baseline;
+    border-left: 4px solid transparent;
+    color: var(--muted-foreground);
+  }
+
+  .git-diff-line[data-kind="add"] {
+    border-color: #0a9c43;
+    background: #e5f5e8;
+    color: var(--specimen-green-border);
+    --change-background: #b9eac5;
+  }
+
+  .git-diff-line[data-kind="del"] {
+    border-color: #c52a25;
+    background: #ffe9e5;
+    color: var(--destructive);
+    --change-background: #ffc9be;
+  }
+
+  .git-diff-line mark {
+    background: var(--change-background);
+    color: inherit;
+    border-radius: 3px;
   }
 
   /* Blue is the deepest pastel; use primary text for secondary copy to preserve contrast. */
