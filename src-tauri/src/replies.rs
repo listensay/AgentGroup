@@ -638,7 +638,8 @@ struct Reply {
 impl Reply {
     fn parse(text: String, sender: &str, members: &[(String, String)]) -> Result<Self, String> {
         let text = text.replace("\r\n", "\n");
-        let (body, assignments) = if let Some((body, block)) = text.rsplit_once("```agentgroup-tasks\n")
+        let mut warnings = Vec::new();
+        let (mut body, candidates) = if let Some((body, block)) = text.rsplit_once("```agentgroup-tasks\n")
             .filter(|(body, _)| {
                 if !body.is_empty() && !body.ends_with('\n') { return false; }
                 let mut fence = None;
@@ -646,21 +647,49 @@ impl Reply {
                 fence.is_none()
             })
         {
-            let json = block.trim_end().strip_suffix("\n```").ok_or("任务派发格式无效")?;
-            let assignments = serde_json::from_str(json).map_err(|_| "任务派发格式无效")?;
-            (body.trim_end().to_owned(), assignments)
+            let entries = block.trim_end().strip_suffix("\n```")
+                .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok());
+            let mut candidates = Vec::new();
+            if let Some(entries) = entries {
+                for entry in entries {
+                    match serde_json::from_value::<Assignment>(entry) {
+                        Ok(assignment) => candidates.push(assignment),
+                        Err(_) => warnings.push("任务未派发（格式无效）".to_owned()),
+                    }
+                }
+            } else {
+                warnings.push("任务未派发（格式无效）".to_owned());
+            }
+            (body.trim_end().to_owned(), candidates)
         } else {
             Self::mention_tasks(text, members)
         };
-        let mut recipients = std::collections::HashSet::new();
-        for assignment in &assignments {
-            if !roles::can_assign(sender, &assignment.recipient) || assignment.task.trim().is_empty()
-                || !recipients.insert(&assignment.recipient) {
-                return Err("派发对象或任务无效".to_owned());
+        let mut recipients = HashSet::new();
+        let mut assignments = Vec::new();
+        for assignment in candidates {
+            let recipient = &assignment.recipient;
+            let reason = if recipient.trim().is_empty() || assignment.task.trim().is_empty() {
+                "对象或任务为空"
+            } else if !roles::can_assign(sender, recipient) {
+                "无派发权限"
+            } else if !recipients.insert(recipient.clone()) {
+                "重复派发"
+            } else {
+                assignments.push(assignment);
+                continue;
+            };
+            let mut warning = format!("任务未派发（{reason}）");
+            if let Some((_, name)) = members.iter().find(|(id, _)| id == recipient) {
+                warning.push_str(&format!("：{name}"));
             }
+            warnings.push(warning);
         }
         if assignments.is_empty() && body.trim().is_empty() {
-            return Err("CLI 未返回回复".to_owned());
+            return Err(warnings.into_iter().next().unwrap_or_else(|| "CLI 未返回回复".to_owned()));
+        }
+        for warning in warnings {
+            if !body.is_empty() { body.push('\n'); }
+            body.push_str(&warning);
         }
         Ok(Self { text: body, assignments })
     }
@@ -893,7 +922,7 @@ mod tests {
         drop(guard);
         let terminal = terminals.finished_snapshot(job.id).await.unwrap();
         assert_eq!(serde_json::to_value(&terminal).unwrap()["closed"], true);
-        let reply = Reply::parse("已完成".into(), "programmer", &job.members).unwrap();
+        let reply = Reply::parse("已完成\n@程序 再次执行".into(), "programmer", &job.members).unwrap();
         assert!(job.agent.avatar.is_some());
         let reply_id = database.transaction(|tx| {
             reply.save(tx, &job, Some("gpt-5.4"), Some(&terminal))?;
@@ -916,7 +945,7 @@ mod tests {
             let text = String::from_utf8(bytes).unwrap();
             assert!(text.contains("\x1b[32m第一条记录\x1b[0m"));
             assert!(text.contains("最后一条记录"));
-            assert_eq!(tx.query_row("SELECT text FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, String>(0))?, "已完成");
+            assert_eq!(tx.query_row("SELECT text FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, String>(0))?, "已完成\n任务未派发（无派发权限）：程序");
             assert_eq!(
                 tx.query_row("SELECT author_model FROM messages WHERE id=?", [&reply_id], |row| row.get::<_, Option<String>>(0))?,
                 Some("gpt-5.4".to_owned()),
@@ -1030,7 +1059,26 @@ mod tests {
         assert_eq!(reply.assignments.len(), 1);
         assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"programmer\",\"task\":\"修改代码\"}]\n```".into(), "tester", &[]).is_err());
         assert!(Reply::parse("```agentgroup-tasks\n[".into(), "planner", &[]).is_err());
-        assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"tester\",\"task\":\"A\"},{\"recipient\":\"tester\",\"task\":\"B\"}]\n```".into(), "planner", &[]).is_err());
+        let reply = Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"tester\",\"task\":\"A\"},{\"recipient\":\"tester\",\"task\":\"B\"}]\n```".into(), "planner", &[]).unwrap();
+        assert_eq!(reply.assignments.len(), 1);
+        assert_eq!(reply.assignments[0].task, "A");
+        assert!(reply.text.contains("重复派发"));
+    }
+
+    #[test]
+    fn invalid_dispatch_blocks_keep_completed_work() {
+        for block in ["[", "bad json\n```", "[{\"recipient\":\"tester\",\"task\":\" \"}]\n```"] {
+            let reply = Reply::parse(format!("已完成\n```agentgroup-tasks\n{block}"), "planner", &dispatch_members()).unwrap();
+            assert!(reply.text.starts_with("已完成\n任务未派发"));
+            assert!(reply.assignments.is_empty());
+        }
+        let reply = Reply::parse(
+            "已完成\n```agentgroup-tasks\n[{\"recipient\":\"artist\"},{\"recipient\":\"tester\",\"task\":\"验收\"}]\n```".into(),
+            "planner", &dispatch_members(),
+        ).unwrap();
+        assert_eq!(reply.text, "已完成\n任务未派发（格式无效）");
+        assert_eq!(reply.assignments.len(), 1);
+        assert_eq!(reply.assignments[0].recipient, "tester");
     }
 
     fn dispatch_members() -> Vec<(String, String)> {
@@ -1090,14 +1138,73 @@ mod tests {
     }
 
     #[test]
-    fn mention_dispatch_rejects_duplicates_and_role_violations() {
-        assert!(Reply::parse("@测试 执行测试\n@测试 再次测试".into(), "planner", &dispatch_members()).is_err());
+    fn mention_dispatch_keeps_first_task_and_rejects_role_violations() {
+        let reply = Reply::parse("@测试 执行测试\n@测试 再次测试".into(), "planner", &dispatch_members()).unwrap();
+        assert_eq!(reply.assignments.len(), 1);
+        assert_eq!(reply.assignments[0].task, "执行测试");
+        assert!(reply.text.contains("重复派发"));
         assert!(Reply::parse("@程序 修改实现".into(), "tester", &dispatch_members()).is_err());
         assert!(Reply::parse("@程序 修改实现".into(), "programmer", &dispatch_members()).is_err());
         assert!(Reply::parse(" \n ".into(), "planner", &dispatch_members()).is_err());
         assert!(Reply::parse("@群助手AI 生成群名".into(), "planner", &dispatch_members()).is_err());
         assert!(Reply::parse("@程序 修改实现".into(), "assistant", &dispatch_members()).is_err());
         assert!(Reply::parse("```agentgroup-tasks\n[{\"recipient\":\"assistant\",\"task\":\"生成群名\"}]\n```".into(), "planner", &dispatch_members()).is_err());
+    }
+
+    #[test]
+    fn custom_bots_dispatch_once_per_request_within_their_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            tx.execute("INSERT INTO projects(id,name,path) VALUES ('project','Project',?)", [directory.path().to_str().unwrap()])?;
+            tx.execute_batch(
+                "INSERT INTO chat_groups(id,project_id,name) VALUES ('group','project','Group');
+                 INSERT INTO agents(id,name,role,cli) VALUES ('git','Git助手','版本管理','codex'),
+                    ('devops','构建与发布（DevOps）','构建与发布','codex'),('outside','群外成员','运维','codex');
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES ('group','git',0),
+                    ('group','devops',1),('group','tester',2),('group','assistant',3);
+                 INSERT INTO messages(id,group_id,text) VALUES ('request','group','推送并发布');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','git','request');",
+            )?;
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            assert!(git.prompt.contains("@构建与发布（DevOps）：构建与发布"));
+            for name in ["Git助手", "测试", "群助手AI", "群外成员"] {
+                assert!(!git.prompt.contains(&format!("@{name}：")));
+            }
+            let reply = Reply::parse(
+                "标签已推送\n@Git助手 重新推送\n@测试 验收\n@群助手AI 重命名\n@构建与发布（DevOps） 跟进发布\n@构建与发布（DevOps） 再次发布".into(),
+                &git.agent_id, &git.members,
+            )?;
+            reply.save(tx, &git, None, None)?;
+            let saved: String = tx.query_row("SELECT text FROM messages WHERE author_id='git'", [], |row| row.get(0))?;
+            assert!(saved.starts_with("标签已推送"));
+            assert!(saved.contains("无派发权限"));
+            assert!(saved.contains("重复派发"));
+            let devops = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(devops.agent_id, "devops");
+            assert!(devops.prompt.contains("Git助手交办给你的任务：跟进发布"));
+            let reply = Reply::parse("已发布\n@Git助手 重新推送".into(), &devops.agent_id, &devops.members)?;
+            assert_eq!(reply.assignments.len(), 1);
+            reply.save(tx, &devops, None, None)?;
+            assert_eq!(tx.query_row("SELECT count(*) FROM reply_jobs", [], |row| row.get::<_, i64>(0))?, 0);
+
+            tx.execute_batch(
+                "INSERT INTO messages(id,group_id,text) VALUES ('next','group','检查发布');
+                 INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES ('group','devops','next');",
+            )?;
+            let devops = claim(tx, &HashMap::new())?.unwrap();
+            let reply = Reply::parse(
+                "已检查\n```agentgroup-tasks\n[{\"recipient\":\"git\",\"task\":\"核对标签\"},{\"recipient\":\"outside\",\"task\":\"检查环境\"}]\n```".into(),
+                &devops.agent_id, &devops.members,
+            )?;
+            reply.save(tx, &devops, None, None)?;
+            let saved: String = tx.query_row("SELECT text FROM messages WHERE reply_to='next'", [], |row| row.get(0))?;
+            assert!(saved.contains("任务未派发（Bot 不在群内）"));
+            let git = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(git.agent_id, "git");
+            assert_eq!(git.request_id, "next");
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub(crate) fn can_assign(sender: &str, recipient: &str) -> bool {
     match sender {
         "planner" => recipient != sender && recipient != "assistant",
         "programmer" => matches!(recipient, "artist" | "tester"),
+        _ if role(sender).is_none() => sender != recipient && role(recipient).is_none(),
         _ => false,
     }
 }
