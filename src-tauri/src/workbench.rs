@@ -340,8 +340,6 @@ impl Workbench {
             "Stop":[hook]
         }));
         atomic_write(&hook_path, &hooks.to_string())?;
-        let mut trusted = vec![project, workspace];
-        trusted.extend(extra_dirs.iter().copied());
         command
             .env("AGENTGROUP_REPLY_CONTROL", control)
             .args(["--dangerously-skip-permissions", "--add-dir"])
@@ -351,13 +349,6 @@ impl Workbench {
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
         }
-        command
-            .arg("--settings")
-            .arg(json!({
-                "trustedWorkspaces": trusted,
-                "toolPermission":"always-proceed",
-                "allowNonWorkspaceAccess":true
-            }).to_string());
         Ok(())
     }
 
@@ -548,9 +539,9 @@ mod tests {
                 }
             } else {
                 assert!(args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
-                let settings: Value = serde_json::from_str(&args[args.iter().position(|arg| arg == "--settings").unwrap() + 1]).unwrap();
-                assert!(settings["permissions"].is_null());
                 if cli == "claude" {
+                    let settings: Value = serde_json::from_str(&args[args.iter().position(|arg| arg == "--settings").unwrap() + 1]).unwrap();
+                    assert!(settings["permissions"].is_null());
                     assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
                     assert_eq!(settings["sandbox"]["enabled"], false);
                     assert!(args.windows(2).any(|pair| pair[0] == "--mcp-config" && Path::new(&pair[1]) == bench.mcp));
@@ -558,10 +549,8 @@ mod tests {
                     assert!(hooks.contains_key("Stop") && hooks.contains_key("StopFailure") && hooks.contains_key("Interrupt"));
                     assert!(!hooks.contains_key("PostToolUseFailure"));
                 } else {
-                    assert_eq!(settings["toolPermission"], "always-proceed");
-                    assert_eq!(settings["allowNonWorkspaceAccess"], true);
+                    assert!(!args.iter().any(|arg| arg == "--settings"));
                     let workspace = bench.home.join("workspace");
-                    assert_eq!(settings["trustedWorkspaces"], json!([project, workspace]));
                     assert!(args.windows(2).any(|pair| pair[0] == "--add-dir" && Path::new(&pair[1]) == workspace));
                     let config: Value = serde_json::from_str(&fs::read_to_string(&bench.mcp).unwrap()).unwrap();
                     let servers = config["mcpServers"].as_object().unwrap();

@@ -423,7 +423,7 @@ export function GitChangesPanel({
                   aria-selected={effectiveScope === "round"}
                   onClick={() => setUserScope("round")}
                   className={cn(
-                    "cursor-pointer rounded-sm px-2 py-0.5 text-[12px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                    "cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
                     effectiveScope === "round"
                       ? "bg-accent text-foreground"
                       : "text-muted-foreground hover:bg-interaction-hover hover:text-foreground",
@@ -437,7 +437,7 @@ export function GitChangesPanel({
                   aria-selected={effectiveScope === "all"}
                   onClick={() => setUserScope("all")}
                   className={cn(
-                    "cursor-pointer rounded-sm px-2 py-0.5 text-[12px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                    "cursor-pointer rounded-sm px-2 py-0.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
                     effectiveScope === "all"
                       ? "bg-accent text-foreground"
                       : "text-muted-foreground hover:bg-interaction-hover hover:text-foreground",

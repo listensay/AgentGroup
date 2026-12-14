@@ -57,9 +57,24 @@ struct CodexCatalogModel {
 }
 
 #[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ClaudeSettings {
     model: Option<String>,
     env: Option<BTreeMap<String, String>>,
+    model_picker: Option<ClaudeModelPicker>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ClaudeModelPicker {
+    options: Vec<ClaudeModelOption>,
+    replace_built_in_options: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeModelOption {
+    model: String,
+    label: Option<String>,
 }
 
 enum ProbeError {
@@ -166,7 +181,14 @@ async fn run_probe_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    command.process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = command.spawn().map_err(ProbeError::Io)?;
     let stdout = child.stdout.take();
@@ -214,6 +236,19 @@ const ENV_NL_START: &[u8] = b"\0__AGENTGROUP_ENV_NL_START__\0";
 const ENV_NL_END: &[u8] = b"\0__AGENTGROUP_ENV_NL_END__\0";
 #[cfg(unix)]
 const SHELL_ENV_SCRIPT: &str = r#"exec /bin/sh -c 'printf "\000__AGENTGROUP_ENV_START__\000"; if env -0 2>/dev/null; then printf "\000__AGENTGROUP_ENV_END__\000"; else printf "\000__AGENTGROUP_ENV_NL_START__\000"; env; printf "\000__AGENTGROUP_ENV_NL_END__\000"; fi'"#;
+
+#[cfg(unix)]
+fn shell_env_script(shell: &Path) -> String {
+    let detect = if shell.file_name() == Some(OsStr::new("fish")) {
+        "functions -q agy; and set -gx AGENTGROUP_SHELL_AGY 1"
+    } else {
+        r#"case "$(command -v agy 2>/dev/null)" in
+            /*) ;;
+            ?*) export AGENTGROUP_SHELL_AGY=1 ;;
+        esac"#
+    };
+    format!("{detect}\n{SHELL_ENV_SCRIPT}")
+}
 
 #[cfg(unix)]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -329,11 +364,11 @@ fn should_inherit_shell_env(key: &OsStr) -> bool {
 
 // Apps launched from the desktop may not inherit paths or proxy/auth variables set by the user's shell.
 #[cfg(unix)]
-async fn login_shell_env() -> Option<BTreeMap<OsString, OsString>> {
-    let shell = env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+async fn login_shell_env(shell: &Path) -> Option<BTreeMap<OsString, OsString>> {
     let mut command = Command::new(shell);
     command
-        .args(["-ilc", SHELL_ENV_SCRIPT])
+        .arg("-ilc")
+        .arg(shell_env_script(shell))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -351,6 +386,7 @@ pub(crate) struct CliEnvironment {
     paths: OsString,
     env: BTreeMap<OsString, OsString>,
     complete: bool,
+    agy_shell: Option<PathBuf>,
 }
 
 impl CliEnvironment {
@@ -359,10 +395,20 @@ impl CliEnvironment {
     }
 
     pub(crate) fn command(&self, name: &str) -> Result<Command, String> {
-        let binary = self
-            .executable(name)
-            .ok_or_else(|| format!("未找到 {name} 命令"))?;
-        let mut command = Command::new(binary);
+        let mut command = if let ("agy", Some(shell)) = (name, &self.agy_shell) {
+            let mut command = Command::new(shell);
+            if shell.file_name() == Some(OsStr::new("fish")) {
+                command.args(["-ilc", "agy $argv", "--"]);
+            } else {
+                command.args(["-ilc", r#"agy "$@""#, "agentgroup"]);
+            }
+            command
+        } else {
+            let binary = self
+                .executable(name)
+                .ok_or_else(|| format!("未找到 {name} 命令"))?;
+            Command::new(binary)
+        };
         command
             .envs(&self.env)
             .env("PATH", &self.paths)
@@ -401,22 +447,26 @@ pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
     let inherited = env::var_os("PATH").unwrap_or_default();
 
     #[cfg(unix)]
-    let (shell_env, shell_path, complete) = if let Some(mut vars) = login_shell_env().await {
+    let shell = PathBuf::from(env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
+    #[cfg(unix)]
+    let (shell_env, shell_path, complete, agy_shell) = if let Some(mut vars) = login_shell_env(&shell).await {
         let shell_path = vars.remove(OsStr::new("PATH"));
+        let agy_shell = vars.remove(OsStr::new("AGENTGROUP_SHELL_AGY")).map(|_| shell);
         vars.retain(|key, _| should_inherit_shell_env(key) && env::var_os(key).is_none());
-        (vars, shell_path, true)
+        (vars, shell_path, true, agy_shell)
     } else {
-        (BTreeMap::new(), None, false)
+        (BTreeMap::new(), None, false, None)
     };
     #[cfg(not(unix))]
-    let (shell_env, shell_path, complete): (_, Option<OsString>, _) =
-        (BTreeMap::new(), None, !inherited.is_empty());
+    let (shell_env, shell_path, complete, agy_shell): (_, Option<OsString>, _, _) =
+        (BTreeMap::new(), None, !inherited.is_empty(), None);
 
     let paths = cli_paths(&inherited, shell_path.as_deref())?;
     Ok(CliEnvironment {
         paths,
         env: shell_env,
         complete,
+        agy_shell,
     })
 }
 
@@ -425,7 +475,7 @@ pub(crate) async fn detect_cli_environment() -> Result<BTreeMap<&'static str, Cl
     let environment = cli_environment().await?;
     let mut report = BTreeMap::new();
     for name in ["codex", "claude", "agy"] {
-        let status = if environment.executable(name).is_some() {
+        let status = if environment.command(name).is_ok() {
             CliStatus::Installed
         } else if environment.complete {
             CliStatus::Missing
@@ -449,7 +499,7 @@ pub(crate) async fn get_cli_models(app: AppHandle, cli: String, member_id: Optio
     };
     match cli.as_str() {
         "codex" => codex_models(&bench, session.path(), workbench_lease.as_ref()).await,
-        "claude" => claude_models(&bench),
+        "claude" => claude_models(&bench).await,
         "agy" => agy_models(&bench, session.path(), workbench_lease.as_ref()).await,
         _ => Err(format!("Unsupported CLI: {cli}")),
     }
@@ -550,16 +600,17 @@ fn claude_settings(dir: &Path) -> Result<ClaudeSettings, String> {
     }
 }
 
-pub(crate) fn claude_provider_env() -> Result<BTreeMap<String, String>, String> {
-    let mut vars = BTreeMap::new();
+fn host_claude_settings() -> Result<ClaudeSettings, String> {
     let host = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| env::home_dir().map(|p| p.join(".claude")));
-    if let Some(dir) = host {
-        let settings = claude_settings(&dir)?;
-        vars = settings.env.unwrap_or_default();
-        vars.retain(|name, _| name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_USE_"));
-        if let Some(model) = settings.model { vars.entry("ANTHROPIC_MODEL".into()).or_insert(model); }
-        vars.retain(|name, _| env::var_os(name).is_none());
-    }
+    host.as_deref().map(claude_settings).unwrap_or_else(|| Ok(ClaudeSettings::default()))
+}
+
+pub(crate) fn claude_provider_env() -> Result<BTreeMap<String, String>, String> {
+    let settings = host_claude_settings()?;
+    let mut vars = settings.env.unwrap_or_default();
+    vars.retain(|name, _| name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_USE_"));
+    if let Some(model) = settings.model { vars.entry("ANTHROPIC_MODEL".into()).or_insert(model); }
+    vars.retain(|name, _| env::var_os(name).is_none());
     Ok(vars)
 }
 
@@ -672,33 +723,50 @@ pub(crate) fn default_model(data_dir: &Path, member_id: &str, cli: &str) -> Opti
     DefaultModelResolver::new(data_dir).resolve(member_id, cli)
 }
 
-fn claude_models(bench: &Workbench) -> Result<CliModelReport, String> {
-    let settings = claude_settings(&bench.config_dir)?;
-    let mut settings_env = claude_provider_env()?;
-    settings_env.extend(settings.env.unwrap_or_default());
-    let default_model = env::var("ANTHROPIC_MODEL")
-        .ok()
-        .or_else(|| settings_env.get("ANTHROPIC_MODEL").cloned())
-        .or(settings.model);
-    let mut models = Vec::new();
+async fn claude_models(bench: &Workbench) -> Result<CliModelReport, String> {
+    let member = claude_settings(&bench.config_dir)?;
+    let host = host_claude_settings()?;
+    let environment = cli_environment().await?;
+    let vars = environment.env.into_iter().chain(env::vars_os()).filter_map(|(key, value)| {
+        if !is_claude_model_variable(key.to_str()?) {
+            return None;
+        }
+        Some((key.into_string().ok()?, value.into_string().ok()?))
+    });
+    Ok(claude_model_report(host, member, vars))
+}
 
-    for (key, value) in &settings_env {
-        if is_claude_model_variable(key) && !value.trim().is_empty() {
-            add_model(&mut models, value, value);
+fn claude_model_report(
+    host: ClaudeSettings,
+    member: ClaudeSettings,
+    environment: impl Iterator<Item = (String, String)>,
+) -> CliModelReport {
+    let mut vars = host.env.unwrap_or_default();
+    if let Some(model) = member.model {
+        vars.insert("ANTHROPIC_MODEL".into(), model);
+    }
+    vars.extend(member.env.unwrap_or_default());
+    vars.extend(environment);
+    let default_model = non_empty(vars.get("ANTHROPIC_MODEL").cloned()).or(host.model);
+    let picker = member.model_picker.or(host.model_picker).unwrap_or_default();
+    let mut models = Vec::new();
+    for option in picker.options {
+        let id = option.model.trim();
+        if !id.is_empty() {
+            add_model(&mut models, id, non_empty(option.label).as_deref().unwrap_or(id));
         }
     }
-    for (key, value) in env::vars() {
-        if is_claude_model_variable(&key) && !value.trim().is_empty() {
-            add_model(&mut models, &value, &value);
+    if !picker.replace_built_in_options {
+        for (key, value) in vars {
+            if is_claude_model_variable(&key) && !value.trim().is_empty() {
+                add_model(&mut models, value.trim(), value.trim());
+            }
+        }
+        if let Some(model) = &default_model {
+            add_model(&mut models, model, model);
         }
     }
-    if let Some(model) = &default_model {
-        add_model(&mut models, model, model);
-    }
-    Ok(CliModelReport {
-        models,
-        default_model,
-    })
+    CliModelReport { models, default_model }
 }
 
 fn is_claude_model_variable(key: &str) -> bool {
@@ -725,19 +793,34 @@ async fn agy_models(
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
 
+    Ok(CliModelReport {
+        models: parse_agy_models(&String::from_utf8_lossy(&output.stdout)),
+        default_model: None,
+    })
+}
+
+fn parse_agy_models(output: &str) -> Vec<CliModel> {
     let mut models = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in output.lines() {
         let Some((id, name)) = line.trim().split_once('\t') else {
             continue;
         };
-        if !id.trim().is_empty() {
-            add_model(&mut models, id.trim(), name.trim());
+        let (id, name) = (id.trim(), name.trim());
+        if id.is_empty() {
+            continue;
+        }
+        if id.starts_with("gemini-") && !id.contains('/')
+            && let Some((base, effort)) = id.rsplit_once('-')
+            && matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max")
+            && let Some((label, suffix)) = name.rsplit_once(" (")
+            && suffix.strip_suffix(')').is_some_and(|value| value.eq_ignore_ascii_case(effort))
+        {
+            add_model(&mut models, base, label);
+        } else {
+            add_model(&mut models, id, name);
         }
     }
-    Ok(CliModelReport {
-        models,
-        default_model: None,
-    })
+    models
 }
 
 fn add_model(models: &mut Vec<CliModel>, id: &str, name: &str) {
@@ -753,6 +836,67 @@ fn add_model(models: &mut Vec<CliModel>, id: &str, name: &str) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_picker_keeps_labels_order_and_distinct_aliases() {
+        let host = serde_json::from_str(r#"{
+            "model":"sonnet[1m]",
+            "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"provider/opus[1m]"},
+            "modelPicker":{"replaceBuiltInOptions":true,"options":[
+                {"label":"Provider · Opus","model":"provider/opus[1m]"},
+                {"label":"Provider (Sonnet)","model":"sonnet"},
+                {"model":"haiku"}
+            ]}
+        }"#).unwrap();
+        let report = claude_model_report(host, ClaudeSettings::default(), std::iter::empty());
+        assert_eq!(report.default_model.as_deref(), Some("sonnet[1m]"));
+        assert_eq!(report.models.len(), 3);
+        assert_eq!(report.models[0].name, "Provider · Opus");
+        assert_eq!(report.models[1].id, "sonnet");
+        assert_eq!(report.models[2].name, "haiku");
+    }
+
+    #[test]
+    fn claude_additive_picker_preserves_member_and_environment_models() {
+        let member = serde_json::from_str(r#"{
+            "model":"custom",
+            "modelPicker":{"options":[{"model":"custom","label":"Custom"}]},
+            "env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"light"}
+        }"#).unwrap();
+        let vars = [("ANTHROPIC_MODEL".into(), "override".into())];
+        let report = claude_model_report(ClaudeSettings::default(), member, vars.into_iter());
+        assert_eq!(report.default_model.as_deref(), Some("override"));
+        assert_eq!(report.models.len(), 3);
+        assert_eq!(report.models[0].name, "Custom");
+        assert_eq!(report.models[1].id, "light");
+    }
+
+    #[test]
+    fn agy_groups_builtin_efforts_but_keeps_provider_variants() {
+        let models = parse_agy_models(concat!(
+            "Fetching available models...\n",
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n",
+            "custom/model\tCustom Model\n",
+            "custom/model:high\tCustom Model (High)\n",
+            "gemini-custom-high\tCustom\n",
+        ));
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].name, "Gemini 4 Neon");
+        assert_eq!(models[2].id, "custom/model:high");
+        assert_eq!(models[3].id, "gemini-custom-high");
+    }
+
+    #[tokio::test]
+    async fn model_probe_has_no_controlling_terminal() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "if (: </dev/tty) 2>/dev/null; then exit 1; fi"]);
+        let Ok(output) = run_probe_command(command, Duration::from_secs(3), None).await else {
+            panic!("probe did not exit");
+        };
+        assert!(output.status.success());
+    }
 
     #[tokio::test]
     async fn cancelled_probe_defers_pending_and_later_removals_until_restart() {
@@ -818,6 +962,7 @@ mod tests {
         let inherited = env::join_paths([inherited_bin.as_path(), Path::new("/bin")]).unwrap();
         let shell_path = env::join_paths([shell_bin.as_path(), inherited_bin.as_path()]).unwrap();
         let mut cli_env = CliEnvironment {
+            agy_shell: None,
             paths: cli_paths(&inherited, Some(&shell_path)).unwrap(),
             env: BTreeMap::new(),
             complete: true,
@@ -942,6 +1087,7 @@ mod tests {
             OsString::from("127.0.0.1,localhost"),
         );
         let cli_env = CliEnvironment {
+            agy_shell: None,
             paths: OsString::from("/bin:/usr/bin"),
             env: env_vars,
             complete: true,
@@ -958,6 +1104,50 @@ mod tests {
         assert!(envs.iter().any(|(key, value)| {
             *key == OsStr::new("CODEX_HOME") && *value == Some(bench.config_dir.as_os_str())
         }));
+    }
+
+    #[tokio::test]
+    async fn shell_detection_distinguishes_ordinary_commands_from_functions_and_aliases() {
+        let shell = Path::new("/bin/sh");
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/echo", root.path().join("agy")).unwrap();
+        for (setup, expected) in [
+            ("", false),
+            (r#"agy() { command agy "$@"; }"#, true),
+            ("alias agy='echo example'", true),
+        ] {
+            let output = Command::new(shell)
+                .arg("-c")
+                .arg(format!("{setup}\n{}", shell_env_script(shell)))
+                .env("PATH", env::join_paths([root.path(), Path::new("/usr/bin")]).unwrap())
+                .env_remove("AGENTGROUP_SHELL_AGY")
+                .output().await.unwrap();
+            let vars = parse_login_shell_env(&output.stdout).unwrap();
+            assert_eq!(vars.contains_key(OsStr::new("AGENTGROUP_SHELL_AGY")), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_shell_passes_model_and_prompt_as_separate_arguments() {
+        let environment = CliEnvironment {
+            agy_shell: Some("/bin/sh".into()),
+            paths: OsString::from("/bin:/usr/bin"),
+            env: BTreeMap::new(),
+            complete: true,
+        };
+        let command = environment.command("agy").unwrap();
+        let mut args = command.as_std().get_args().skip(1);
+        let script = args.next().unwrap().to_str().unwrap();
+        let prompt = "'quoted' $(echo text)\nsecond line";
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(r#"agy() {{ printf '%s\n' "$@"; }}
+{script}"#))
+            .args(args)
+            .args(["--model", "example/model:high", "--prompt-interactive", prompt])
+            .output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("--model\nexample/model:high\n--prompt-interactive\n{prompt}\n").as_bytes());
     }
 
     #[tokio::test]

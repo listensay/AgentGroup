@@ -9,6 +9,7 @@ import {
 import { ArrowUp, Hash, ImagePlus, Reply, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupButton } from "@/components/ui/input-group";
 import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import {
@@ -147,7 +148,7 @@ export function Composer({
       void run(onSend);
       composerRef.current?.focus();
     }}>
-      <input
+      <Input
         ref={fileInputRef}
         type="file"
         accept="image/*"
@@ -203,15 +204,17 @@ export function Composer({
                       title={image.name}
                       className="size-full object-cover"
                     />
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="icon-sm"
                       disabled={busy}
                       aria-label={`移除图片 ${image.name}`}
                       onClick={() => { setAttachmentError(""); onRemoveImage(image.id); }}
-                      className="absolute top-1 right-1 grid size-5 cursor-pointer place-items-center rounded-full bg-black/70 text-white transition-colors hover:bg-black focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      className="absolute top-1 right-1 size-5 cursor-pointer rounded-full border-0 bg-black/70 text-white hover:bg-black hover:text-white focus-visible:outline-offset-1"
                     >
                       <X className="size-3" aria-hidden="true" />
-                    </button>
+                    </Button>
                   </div>
                 ))}
               </div>

@@ -26,7 +26,6 @@ interface Workspace {
   selected: string | null;
   messages: Message[];
   collaborations: Collaboration[];
-  dark: boolean;
   imported: boolean;
 }
 
@@ -39,8 +38,7 @@ export type Change =
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
   | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
   | { type: "retryJob" | "dismissJob"; id: number }
-  | { type: "cancelCollaboration"; id: number }
-  | { type: "setTheme"; dark: boolean };
+  | { type: "cancelCollaboration"; id: number };
 
 const oldWorkspaceKey = "agentgroup.workspace.v1";
 

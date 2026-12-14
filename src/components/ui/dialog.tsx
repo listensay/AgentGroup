@@ -45,7 +45,13 @@ function DialogHeader({ className, ...props }: ComponentProps<"div">) {
 }
 
 function DialogFooter({ className, ...props }: ComponentProps<"div">) {
-  return <div data-slot="dialog-footer" className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)} {...props} />;
+  return (
+    <div
+      data-slot="dialog-footer"
+      className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:h-8 [&>button]:px-3 [&>button]:py-1", className)}
+      {...props}
+    />
+  );
 }
 
 export { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogOverlay, DialogTitle, dialogAnimation, dialogContentStyles, dialogOverlayStyles };

@@ -10,6 +10,7 @@ import {
   type AgentId,
   type FileRefRange,
 } from "@/lib/chat";
+import { cn } from "@/lib/utils";
 
 interface MentionMembers {
   members: AgentId[];
@@ -105,7 +106,10 @@ export function MentionText({
         <span
           key={`m-${token.start}`}
           data-mention={token.id}
-          className="inline rounded-tags bg-blue-600 px-0.5 py-[3px] text-[14px] text-white box-decoration-clone [line-height:inherit]"
+          className={cn(
+            "inline rounded-tags px-0.5 py-[3px] text-[14px] box-decoration-clone [line-height:inherit]",
+            own ? "bg-white text-black" : "bg-mention text-white group-data-[variant=secondary]/bubble:bg-primary",
+          )}
         >
           {raw}
         </span>,
@@ -117,7 +121,7 @@ export function MentionText({
           data-file-ref={token.path}
           className={own
             ? "inline rounded-tags bg-white/20 px-0.5 py-[3px] text-[14px] text-white box-decoration-clone [line-height:inherit]"
-            : "inline rounded-tags bg-sky-tint/80 px-0.5 py-[3px] text-[14px] text-cobalt box-decoration-clone [line-height:inherit]"}
+            : "inline rounded-tags bg-specimen-blue px-0.5 py-[3px] text-[14px] text-mention inset-ring inset-ring-specimen-blue-border box-decoration-clone [line-height:inherit]"}
         >
           {raw}
         </span>,
@@ -133,7 +137,7 @@ export function MentionText({
           onClick={() => { void openPath(targetPath).catch(() => undefined); }}
           className={own
             ? "inline cursor-pointer rounded-tags bg-white/20 px-1 py-[2px] text-[14px] text-white underline decoration-white/50 underline-offset-2 transition-colors hover:bg-white/30 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring box-decoration-clone [line-height:inherit]"
-            : "inline cursor-pointer rounded-tags bg-sky-tint/80 px-1 py-[2px] text-[14px] text-cobalt underline decoration-cobalt/40 underline-offset-2 transition-colors hover:bg-sky-tint focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring box-decoration-clone [line-height:inherit]"}
+            : "inline cursor-pointer rounded-tags bg-specimen-blue px-1 py-[2px] text-[14px] text-mention inset-ring inset-ring-specimen-blue-border underline decoration-mention/40 underline-offset-2 transition-colors hover:bg-blue-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring box-decoration-clone [line-height:inherit]"}
         >
           {raw}
         </button>,

@@ -63,7 +63,7 @@ export const GIT_STATUS_META: Record<string, GitFileStatusMeta> = {
   M: { code: "M", label: "已修改", toneClass: "text-specimen-orange-border" },
   A: { code: "A", label: "新增", toneClass: "text-specimen-green-border" },
   D: { code: "D", label: "已删除", toneClass: "text-destructive" },
-  R: { code: "R", label: "重命名", toneClass: "text-specimen-blue-border" },
+  R: { code: "R", label: "重命名", toneClass: "text-mention" },
   U: { code: "?", label: "未跟踪", toneClass: "text-specimen-green-border" },
 };
 

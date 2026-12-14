@@ -17,12 +17,12 @@ const badgeVariants = cva(
           "border-destructive bg-transparent text-destructive [a&]:hover:bg-destructive/10 focus-visible:outline-destructive",
         outline:
           "border-border bg-transparent text-foreground [a&]:hover:bg-interaction-hover",
-        pink: "border-specimen-pink-border bg-specimen-pink text-foreground",
-        orange: "border-specimen-orange-border bg-specimen-orange text-foreground",
-        green: "border-specimen-green-border bg-specimen-green text-foreground",
-        blue: "border-specimen-blue-border bg-specimen-blue text-foreground",
-        teal: "border-specimen-teal-border bg-specimen-teal text-foreground",
-        purple: "border-specimen-purple-border bg-specimen-purple text-foreground",
+        pink: "border-pink-200 bg-pink-50 text-pink-700",
+        orange: "border-orange-200 bg-orange-50 text-orange-700",
+        green: "border-green-200 bg-green-50 text-green-700",
+        blue: "border-specimen-blue-border bg-specimen-blue text-mention",
+        teal: "border-teal-200 bg-teal-50 text-teal-700",
+        purple: "border-purple-200 bg-purple-50 text-purple-700",
       },
     },
     defaultVariants: {

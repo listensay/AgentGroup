@@ -48,7 +48,7 @@ function GroupStatusMark({ status }: { status: GroupJobStatus }) {
   if (status === "running") {
     return (
       <span
-        className="ml-auto inline-flex shrink-0 items-center text-cobalt dark:text-sky-300"
+        className="ml-auto inline-flex shrink-0 items-center text-cobalt"
         data-group-status="running"
         role="status"
         aria-label="运行中"
@@ -207,7 +207,7 @@ export function Sidebar({ projects, groups, selected, page, updateAvailable, onS
       <SidebarHeader className="gap-0 p-0">
         {nativeMacWindow && <div data-tauri-drag-region data-window-controls aria-hidden="true"
           className="h-11 shrink-0 select-none in-data-[navigation=sheet]:hidden" />}
-        <div className="flex min-h-[72px] items-center justify-between gap-2 px-4 in-data-[navigation=sheet]:pr-14">
+        <div data-tauri-drag-region="deep" className="flex min-h-[72px] items-center justify-between gap-2 px-4 in-data-[navigation=sheet]:pr-14">
           <div className="flex min-w-0 items-center gap-2">
             <span className="grid size-7 place-items-center rounded-sm bg-deep-iris text-white [&>svg]:size-[18px]"><MessagesSquare aria-hidden="true" /></span>
             <span className="font-display text-subheading font-medium">AgentGroup</span>

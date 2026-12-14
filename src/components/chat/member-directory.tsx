@@ -1,8 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Pencil, Plus, Settings2, Trash2 } from "lucide-react";
+import { Pencil, Settings2, Trash2 } from "lucide-react";
 
-import { SearchInput } from "@/components/search-input";
 import { Button } from "@/components/ui/button";
 import { DialogClose, DialogFooter } from "@/components/ui/dialog";
 import { Empty, EmptyDescription } from "@/components/ui/empty";
@@ -11,11 +10,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cliName, cliTools, type CliId } from "@/lib/cli";
+import { cliTools, type CliId } from "@/lib/cli";
 import { randomAvatar } from "@/lib/avatars";
 import { agentsByName, type AgentCatalog, type AgentId, type AgentProfile, type MemberRole } from "@/lib/chat";
+import { cn } from "@/lib/utils";
 import { DeleteDialog, FormDialog, useDialogState, usePendingAction } from "./dialogs";
 import { CliIdentity, MemberIdentity } from "./identity";
 import { MemberWorkbench } from "./member-workbench";
@@ -24,6 +25,7 @@ import { AvatarPicker } from "./avatar-picker";
 type MemberDialog = { type: "form"; id?: AgentId } | { type: "workbench"; id: AgentId } | { type: "delete"; id: AgentId; name: string };
 type CliModel = { id: string; name: string };
 type CliModelReport = { models: CliModel[]; defaultModel: string | null };
+const CLI_DEFAULT = "__cli_default__";
 
 interface MemberFormProps {
   agents: AgentCatalog;
@@ -65,6 +67,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
     otherId !== id && agent.name.toLowerCase() === name.trim().toLowerCase(),
   );
   const canSave = !!name.trim() && !!role.trim() && !duplicate;
+  const defaultModelLabel = defaultModel ? `CLI 默认（${defaultModel}）` : "CLI 默认";
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -98,9 +101,14 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
         <RadioGroup aria-labelledby={`${formId}-cli`} className="gap-2" value={cli}
           onValueChange={(value) => { setCli(value as CliId); setModel(""); }}>
           {cliTools.map(({ command, name: toolName }) => (
-            <Label key={command} htmlFor={`${formId}-${command}`} className="cursor-pointer justify-start gap-3 rounded-nav border border-transparent px-3 py-2.5 transition-colors hover:bg-interaction-hover/20 has-data-[state=checked]:bg-interaction-hover/45 has-data-[state=checked]:hover:bg-interaction-hover/45">
+            <Label key={command} htmlFor={`${formId}-${command}`} className={cn(
+              "cursor-pointer justify-start gap-3 rounded-nav border px-3 py-2.5 transition-colors",
+              cli === command
+                ? "border-primary bg-primary/10 text-primary"
+                : "border-transparent hover:bg-interaction-hover",
+            )}>
               <RadioGroupItem id={`${formId}-${command}`} value={command} />
-              <span className="flex flex-1 items-center justify-between gap-3"><strong className="font-medium">{toolName}</strong><code className="text-caption text-muted-foreground">{command}</code></span>
+              <span className="flex flex-1 items-center justify-between gap-3"><strong className="font-medium">{toolName}</strong><code className={cn("text-caption", cli !== command && "text-muted-foreground")}>{command}</code></span>
             </Label>
           ))}
         </RadioGroup>
@@ -108,15 +116,22 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
       <Field>
         <FieldLabel htmlFor={`${formId}-model`}>模型</FieldLabel>
         <div className="flex min-w-0 items-center gap-2" aria-busy={modelStatus === "loading"}>
-          <select id={`${formId}-model`} className="h-10 min-w-0 flex-1 rounded-nav border border-input bg-input-surface px-3 text-body-sm disabled:opacity-60" value={model}
+          <Select
+            value={model || CLI_DEFAULT}
             disabled={modelStatus !== "ready"}
-            onChange={(event) => setModel(event.target.value)}>
-            {modelStatus === "loading" && <option value="">读取中</option>}
-            {modelStatus === "failed" && <option value="">读取失败</option>}
-            {modelStatus === "ready" && <option value="">{defaultModel ? `CLI 默认（${defaultModel}）` : "CLI 默认"}</option>}
-            {model && !models.some((option) => option.id === model) && <option value={model}>{model}</option>}
-            {models.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
-          </select>
+            onValueChange={(value) => setModel(value === CLI_DEFAULT ? "" : value)}
+          >
+            <SelectTrigger id={`${formId}-model`} className="flex-1">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={CLI_DEFAULT}>
+                {modelStatus === "loading" ? "读取中" : modelStatus === "failed" ? "读取失败" : defaultModelLabel}
+              </SelectItem>
+              {model && !models.some((option) => option.id === model) && <SelectItem value={model}>{model}</SelectItem>}
+              {models.map((option) => <SelectItem key={option.id} value={option.id}>{option.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
           {modelStatus === "failed" && <Button type="button" variant="outline" size="sm"
             onClick={() => setModelRequest((request) => request + 1)}>重试</Button>}
         </div>
@@ -138,15 +153,10 @@ interface DirectoryProps {
 }
 
 export function MemberDirectory({ agents, roles, navigation, onSave, onDelete }: DirectoryProps) {
-  const [query, setQuery] = useState("");
   const { dialog, showDialog, closeDialog } = useDialogState<MemberDialog>();
   const opener = useRef<HTMLButtonElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
-  const search = query.trim().toLowerCase();
-  const matches = agentsByName(agents).filter(([, agent]) =>
-    agent.name.toLowerCase().includes(search) || agent.role.toLowerCase().includes(search) ||
-    cliName(agent.cli).toLowerCase().includes(search) || agent.model?.toLowerCase().includes(search),
-  );
+  const sortedAgents = agentsByName(agents);
 
   function open(next: MemberDialog, trigger: HTMLButtonElement) {
     opener.current = trigger;
@@ -162,19 +172,20 @@ export function MemberDirectory({ agents, roles, navigation, onSave, onDelete }:
   return (
     <>
       <ScrollArea className="min-h-0 min-w-0" viewportProps={{ role: "region", "aria-label": "Bot列表" }}>
-        <div className="mx-auto max-w-[1060px] px-inset py-5">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              {navigation}
-              <SearchInput className="max-w-xs" label="搜索 Bot、CLI 或模型" value={query} onChange={setQuery} />
-            </div>
-            <Button ref={addButton} type="button" size="sm"
+        <header data-tauri-drag-region="deep" className="select-none pt-5 pb-4">
+          <div className="mx-auto flex max-w-[1060px] items-center gap-3 px-inset">
+            {navigation}
+            <Button ref={addButton} type="button" variant="link" size="sm"
+              className="ml-auto text-caption text-blue-700 hover:text-blue-800 hover:no-underline"
               onClick={(event) => open({ type: "form" }, event.currentTarget)}>
-              <Plus aria-hidden="true" /> 新增 Bot
+              新增 Bot
             </Button>
           </div>
-          {matches.length ? (
-            <Table className="min-w-[36rem] table-fixed bg-card [&_tr]:border-separator [&_th]:px-4 [&_td]:px-4" aria-label="Bot列表">
+        </header>
+        <div className="mx-auto max-w-[1060px] px-inset pb-5">
+          {sortedAgents.length ? (
+            <Table containerClassName="rounded-cards border border-separator"
+              className="min-w-[36rem] table-fixed bg-card [&_tr]:border-separator [&_th]:px-4 [&_td]:px-4" aria-label="Bot列表">
               <TableHeader className="bg-background">
                 <TableRow>
                   <TableHead scope="col" className="w-[30%]">Bot</TableHead>
@@ -183,12 +194,12 @@ export function MemberDirectory({ agents, roles, navigation, onSave, onDelete }:
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {matches.map(([id, agent]) => (
+                {sortedAgents.map(([id, agent]) => (
                   <TableRow key={id}>
                     <TableHead scope="row" className="whitespace-normal">
                       <div className="flex items-center gap-2.5 py-2"><MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} /></div>
                     </TableHead>
-                    <TableCell><div className="grid gap-1 whitespace-normal wrap-anywhere"><CliIdentity cli={agent.cli} /><small className="text-caption text-muted-foreground">{agent.model ?? "CLI 默认"}</small></div></TableCell>
+                    <TableCell><CliIdentity cli={agent.cli} model={agent.model} /></TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-1">
                         <Tooltip>
@@ -220,16 +231,14 @@ export function MemberDirectory({ agents, roles, navigation, onSave, onDelete }:
                 ))}
               </TableBody>
             </Table>
-          ) : <Empty role="status"><EmptyDescription>{search ? "未找到 Bot" : "暂无 Bot"}</EmptyDescription></Empty>}
+          ) : <Empty role="status"><EmptyDescription>暂无 Bot</EmptyDescription></Empty>}
         </div>
       </ScrollArea>
       {dialog?.type === "form" && (
         <FormDialog open={dialog.open} title={dialog.id ? "编辑 Bot" : "新增 Bot"}
           onDismiss={() => closeDialog("form")} onCloseAutoFocus={restoreFocus}>
           <MemberForm key={dialog.id ?? "new-member"} agents={agents} id={dialog.id} preset={roles.find((role) => role.id === dialog.id)} onSave={async (profile) => {
-            if (!await onSave(profile, dialog.id)) return;
-            if (!dialog.id) setQuery("");
-            closeDialog("form");
+            if (await onSave(profile, dialog.id)) closeDialog("form");
           }} />
         </FormDialog>
       )}

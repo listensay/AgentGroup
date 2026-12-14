@@ -1,14 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  ArrowDown,
   AtSign,
   Ban,
   CheckCircle2,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Clock,
   Crosshair,
   Plus,
@@ -80,7 +77,7 @@ interface DetailsProps {
 function TaskStatusIcon({ status }: { status: CollaborationTaskStatus }) {
   switch (status) {
     case "running":
-      return <Spinner className="size-3.5 shrink-0 text-specimen-blue-border" aria-hidden="true" />;
+      return <Spinner className="size-3.5 shrink-0 text-mention" aria-hidden="true" />;
     case "completed":
       return <CheckCircle2 className="size-3.5 shrink-0 text-specimen-green-border" aria-hidden="true" />;
     case "failed":
@@ -95,10 +92,18 @@ function TaskStatusIcon({ status }: { status: CollaborationTaskStatus }) {
   }
 }
 
+const TASK_BADGE_COLORS = ["blue", "orange", "teal", "purple", "pink", "green"] as const;
+
+function taskBadgeColor(task: CollaborationTask) {
+  const number = Number(task.taskKey.match(/\d+$/)?.[0]);
+  const index = number > 0 ? number - 1 : task.position;
+  return TASK_BADGE_COLORS[index % TASK_BADGE_COLORS.length];
+}
+
 function taskCardTone(status: CollaborationTaskStatus): string {
   switch (status) {
     case "running":
-      return "border-specimen-blue-border/70 bg-specimen-blue/15";
+      return "border-specimen-blue-border bg-specimen-blue/50";
     case "failed":
       return "border-destructive/60 bg-destructive/5";
     case "completed":
@@ -128,22 +133,22 @@ function progressBarColor(status: Collaboration["status"]): string {
 
 function TaskCard({
   task,
+  stageNumber,
+  parallelCount,
   agents,
   taskByKey,
   taskJob,
   locateTarget,
-  expanded,
-  onToggleExpand,
   onLocate,
   onRetryJob,
 }: {
   task: CollaborationTask;
+  stageNumber: number;
+  parallelCount: number;
   agents: AgentCatalog;
   taskByKey: Map<string, CollaborationTask>;
   taskJob?: ReplyJob;
   locateTarget: LocateTarget | null;
-  expanded: boolean;
-  onToggleExpand: () => void;
   onLocate: (target: LocateTarget) => void;
   onRetryJob: (id: number) => Promise<boolean>;
 }) {
@@ -154,20 +159,25 @@ function TaskCard({
   const activeError = task.status === "failed" ? (task.error || task.lastError) : null;
   const previousError = task.status !== "failed" && task.lastError ? task.lastError : null;
   const canRetry = taskJob?.status === "failed" && taskJob.error !== "前序任务执行失败，后续任务已停止";
-  const hasExtraDetail = (
-    task.description.trim().length > 0 && task.description.trim() !== task.title.trim()
-  ) || Boolean(task.resultSummary?.trim());
+  const CardContent = locateTarget ? "button" : "div";
 
-  return (
-    <article
-      aria-label={`任务 ${task.taskKey} ${task.title}`}
-      className={cn("rounded-cards border p-3 transition-colors", taskCardTone(task.status))}
+  const content = (
+    <CardContent
+      type={locateTarget ? "button" : undefined}
+      onClick={locateTarget ? () => onLocate(locateTarget) : undefined}
+      className={cn(
+        "block w-full rounded-cards p-3 text-left",
+        locateTarget && "cursor-pointer transition-colors hover:bg-foreground/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+      )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <Badge variant="outline" className="px-1.5 py-0.5 font-mono text-[12px] tracking-normal">
+      <span className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Badge variant={taskBadgeColor(task)} className="px-1.5 py-0.5 font-mono text-[12px] tracking-normal">
             {task.taskKey}
           </Badge>
+          <span className="text-[12px] font-medium text-muted-foreground">
+            阶段 {stageNumber}{parallelCount > 1 && ` · 并行 ${parallelCount}`}
+          </span>
           {rework && (
             <Badge variant="orange" className="px-1.5 py-0.5 text-[12px] tracking-normal">
               返工
@@ -176,12 +186,12 @@ function TaskCard({
           {task.attempt > 1 && (
             <span className="text-[12px] tabular-nums text-muted-foreground">第 {task.attempt} 次</span>
           )}
-        </div>
+        </span>
         <span
           className={cn(
             "inline-flex shrink-0 items-center gap-1 text-[12px] font-medium",
             task.status === "failed" && "text-destructive",
-            task.status === "running" && "text-specimen-blue-border",
+            task.status === "running" && "text-mention",
             task.status === "completed" && "text-specimen-green-border",
             task.status !== "failed" && task.status !== "running" && task.status !== "completed" && "text-muted-foreground",
           )}
@@ -189,21 +199,21 @@ function TaskCard({
           <TaskStatusIcon status={task.status} />
           {statusMeta.label}
         </span>
-      </div>
+      </span>
 
-      <p className="mt-2 text-[14px] font-medium leading-5 text-foreground wrap-anywhere">{task.title}</p>
+      <span className="mt-2 block text-[14px] font-medium leading-5 text-foreground wrap-anywhere">{task.title}</span>
 
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5 text-muted-foreground">
+      <span className="mt-1.5 flex min-h-5.5 flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5 text-muted-foreground">
         <span className="truncate font-medium text-foreground/80">{ownerName}</span>
         {task.dependsOn.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1">
+          <span className="flex flex-wrap items-center gap-1">
             <span>依赖</span>
             {task.dependsOn.map((dependencyKey, index) => {
               const dependency = taskByKey.get(dependencyKey.toLowerCase());
               const badge = (
                 <Badge
                   key={`${dependencyKey}-${index}`}
-                  variant="secondary"
+                  variant={dependency ? taskBadgeColor(dependency) : "secondary"}
                   className="px-1.5 py-0 font-mono text-[12px] tracking-normal"
                 >
                   {dependency?.taskKey ?? dependencyKey}
@@ -219,81 +229,45 @@ function TaskCard({
                 </Tooltip>
               );
             })}
-          </div>
+          </span>
         )}
-      </div>
+      </span>
 
       {activeError && (
-        <p
+        <span
           role="alert"
-          className="mt-2 rounded-sm border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere text-destructive"
+          className="mt-2 block rounded-sm border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere text-destructive"
         >
           {activeError}
-        </p>
+        </span>
       )}
 
       {previousError && (
-        <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground line-clamp-2 wrap-anywhere">
+        <span className="mt-1.5 text-[12px] leading-5 text-muted-foreground line-clamp-2 wrap-anywhere">
           上次失败：{previousError}
-        </p>
+        </span>
       )}
+    </CardContent>
+  );
 
-      {expanded && hasExtraDetail && (
-        <div className="mt-2 space-y-1.5 border-t border-separator/80 pt-2 text-[12px] leading-5 text-muted-foreground select-text">
-          {task.description.trim().length > 0 && task.description.trim() !== task.title.trim() && (
-            <p className="whitespace-pre-wrap wrap-anywhere">{task.description.trim()}</p>
-          )}
-          {task.resultSummary?.trim() && (
-            <p className="whitespace-pre-wrap wrap-anywhere text-foreground/85">
-              结果摘要：{task.resultSummary.trim()}
-            </p>
-          )}
-        </div>
-      )}
-
-      {(locateTarget || canRetry || hasExtraDetail) && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {locateTarget && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 gap-1 px-2 text-[12px]"
-              onClick={() => onLocate(locateTarget)}
-            >
-              <Crosshair className="size-3.5" aria-hidden="true" />
-              定位消息
-            </Button>
-          )}
-          {canRetry && taskJob && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 gap-1 px-2 text-[12px]"
-              disabled={busy}
-              onClick={() => void run(() => onRetryJob(taskJob.id))}
-            >
-              <RotateCcw className="size-3.5" aria-hidden="true" />
-              重试
-            </Button>
-          )}
-          {hasExtraDetail && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="ml-auto h-7 gap-1 px-1.5 text-[12px] text-muted-foreground"
-              onClick={onToggleExpand}
-              aria-expanded={expanded}
-            >
-              {expanded ? "收起" : "详情"}
-              {expanded
-                ? <ChevronUp className="size-3.5" aria-hidden="true" />
-                : <ChevronDown className="size-3.5" aria-hidden="true" />}
-            </Button>
-          )}
-        </div>
+  return (
+    <article
+      aria-label={`任务 ${task.taskKey} ${task.title}`}
+      className={cn("rounded-cards border", taskCardTone(task.status))}
+    >
+      {content}
+      {canRetry && taskJob && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mb-3 ml-3 h-7 gap-1 px-2 text-[14px]"
+          disabled={busy}
+          onClick={() => void run(() => onRetryJob(taskJob.id))}
+        >
+          <RotateCcw className="size-3.5" aria-hidden="true" />
+          重试
+        </Button>
       )}
     </article>
   );
@@ -315,14 +289,12 @@ export function GroupDetails({
   const running = new Set(group.jobs.filter((job) => job.status === "running").map((job) => job.agentId));
   const gitRefreshSignal = `${messages.length}:${group.jobs.map((job) => `${job.id}:${job.status}`).join(",")}`;
   const [selectedCollaborationId, setSelectedCollaborationId] = useState<number | null>(null);
-  const [expandedTaskIds, setExpandedTaskIds] = useState<ReadonlySet<number>>(() => new Set());
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const { busy: cancelling, run: runCancel } = usePendingAction();
   const { busy: retryingPlanning, run: runRetryPlanning } = usePendingAction();
 
   useEffect(() => {
     setSelectedCollaborationId(null);
-    setExpandedTaskIds(new Set());
     setCancelDialogOpen(false);
   }, [group.id]);
 
@@ -348,6 +320,25 @@ export function GroupDetails({
     () => (activeCollaboration ? layoutCollaborationTasks(activeCollaboration.tasks) : []),
     [activeCollaboration],
   );
+  const taskListRef = useRef<HTMLOListElement>(null);
+  const scrollable = (activeCollaboration?.tasks.length ?? 0) > 2;
+  useLayoutEffect(() => {
+    const list = taskListRef.current;
+    if (!list || !scrollable) return;
+    const [first, second] = list.children;
+    const fitTwoCards = () => {
+      const height = second.getBoundingClientRect().bottom - first.getBoundingClientRect().top;
+      list.style.maxHeight = `${height}px`;
+    };
+    fitTwoCards();
+    const observer = new ResizeObserver(fitTwoCards);
+    observer.observe(first);
+    observer.observe(second);
+    return () => {
+      observer.disconnect();
+      list.style.removeProperty("max-height");
+    };
+  }, [stages, scrollable]);
   const taskByKey = useMemo(() => {
     const map = new Map<string, CollaborationTask>();
     if (activeCollaboration) {
@@ -375,16 +366,6 @@ export function GroupDetails({
     const target = collaborations[nextIndex];
     if (!target) return;
     setSelectedCollaborationId(target.id === defaultCollaboration?.id ? null : target.id);
-    setExpandedTaskIds(new Set());
-  }
-
-  function toggleTaskDetail(taskId: number) {
-    setExpandedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) next.delete(taskId);
-      else next.add(taskId);
-      return next;
-    });
   }
 
   async function confirmCancelCollaboration() {
@@ -397,9 +378,9 @@ export function GroupDetails({
   return (
     <>
       <ScrollArea className="h-full min-h-0 select-none">
-        <div className="space-y-5 px-4 py-5 pt-4 xl:px-5">
+        <div className="space-y-5 px-4 pb-5 xl:px-5">
           <section aria-label="当前协作进度">
-            <div className="flex items-center justify-between gap-2">
+            <div data-tauri-drag-region="deep" className="-mx-4 flex items-center justify-between gap-2 px-4 pt-4 pb-3 xl:-mx-5 xl:px-5">
               <h2 className="font-sans text-[14px] font-semibold leading-5 text-foreground">当前协作进度</h2>
               {activeCollaboration && (
                 <Badge
@@ -412,9 +393,9 @@ export function GroupDetails({
             </div>
 
             {!activeCollaboration || !summary ? (
-              <p className="mt-2.5 text-[14px] leading-5 text-muted-foreground">暂无协作任务</p>
+              <p className="text-[14px] leading-5 text-muted-foreground">暂无协作任务</p>
             ) : (
-              <div className="mt-3 space-y-3">
+              <div className="space-y-3">
                 {collaborations.length > 1 && (
                   <div className="flex items-center justify-between gap-2 rounded-nav border border-border bg-secondary/40 px-2.5 py-1.5">
                     <span className="text-[12px] tabular-nums text-muted-foreground">
@@ -458,7 +439,7 @@ export function GroupDetails({
                 )}
 
                 <div className="rounded-cards border border-border bg-secondary/35 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-[14px] font-medium leading-5 text-foreground tabular-nums">
                       {summary.total > 0
                         ? `已完成 ${summary.doneCount}/${summary.total}`
@@ -466,7 +447,45 @@ export function GroupDetails({
                           ? "规划任务中"
                           : COLLABORATION_STATUS_META[activeCollaboration.status].label}
                     </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="-my-1 -mr-1 flex shrink-0 items-center gap-1">
+                      {collaborationLocateTarget && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              className="size-7"
+                              aria-label="定位消息"
+                              onClick={() => onLocate(collaborationLocateTarget)}
+                            >
+                              <Crosshair className="size-3.5" aria-hidden="true" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>定位消息</TooltipContent>
+                        </Tooltip>
+                      )}
+                      {cancellable && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              className="size-7 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              aria-label="终止协作"
+                              onClick={() => setCancelDialogOpen(true)}
+                            >
+                              <Square className="size-3.5 fill-current" aria-hidden="true" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>终止协作</TooltipContent>
+                        </Tooltip>
+                      )}
+                    </div>
+                  </div>
+                  {(activeCollaboration.reworkCount > 0 || summary.failed > 0) && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {activeCollaboration.reworkCount > 0 && (
                         <Badge variant="orange" className="px-1.5 py-0.5 text-[12px] tracking-normal tabular-nums">
                           返工 {activeCollaboration.reworkCount} 次
@@ -478,7 +497,7 @@ export function GroupDetails({
                         </Badge>
                       )}
                     </div>
-                  </div>
+                  )}
 
                   {summary.total > 0 && (
                     <div
@@ -502,46 +521,18 @@ export function GroupDetails({
                     </p>
                   )}
 
-                  {(collaborationLocateTarget || cancellable || planningJob?.status === "failed") && (
-                    <div className="mt-3 flex flex-wrap items-center gap-2">
-                      {collaborationLocateTarget && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-8 gap-1.5 px-2.5 text-[14px]"
-                          onClick={() => onLocate(collaborationLocateTarget)}
-                        >
-                          <Crosshair className="size-3.5" aria-hidden="true" />
-                          定位消息
-                        </Button>
-                      )}
-                      {planningJob?.status === "failed" && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-8 gap-1.5 px-2.5 text-[14px]"
-                          disabled={retryingPlanning}
-                          onClick={() => void runRetryPlanning(() => onRetryJob(planningJob.id))}
-                        >
-                          <RotateCcw className="size-3.5" aria-hidden="true" />
-                          重试
-                        </Button>
-                      )}
-                      {cancellable && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-8 gap-1.5 border-destructive/40 px-2.5 text-[14px] text-destructive hover:bg-destructive/10 hover:text-destructive"
-                          onClick={() => setCancelDialogOpen(true)}
-                        >
-                          <Square className="size-3 fill-current" aria-hidden="true" />
-                          终止协作
-                        </Button>
-                      )}
-                    </div>
+                  {planningJob?.status === "failed" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="mt-3 h-8 gap-1.5 px-2.5 text-[14px]"
+                      disabled={retryingPlanning}
+                      onClick={() => void runRetryPlanning(() => onRetryJob(planningJob.id))}
+                    >
+                      <RotateCcw className="size-3.5" aria-hidden="true" />
+                      重试
+                    </Button>
                   )}
                 </div>
 
@@ -552,7 +543,7 @@ export function GroupDetails({
                         {coordinatorName ? `协调者：${coordinatorName}` : "任务拆解"}
                       </span>
                       {activeCollaboration.status === "planning" && (
-                        <Spinner className="size-4 text-specimen-blue-border" aria-label="规划中" />
+                        <Spinner className="size-4 text-mention" aria-label="规划中" />
                       )}
                     </div>
                     {planningJob?.status === "failed" && planningJob.error && (
@@ -562,38 +553,27 @@ export function GroupDetails({
                     )}
                   </div>
                 ) : (
-                  <ol className="space-y-2" aria-label="协作任务依赖顺序">
-                    {stages.map((stage, stageIndex) => (
-                      <li key={stage.stage}>
-                        {stageIndex > 0 && (
-                          <div className="flex justify-center py-1 text-muted-foreground" aria-hidden="true">
-                            <ArrowDown className="size-3.5" />
-                          </div>
-                        )}
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-muted-foreground">
-                            <span>阶段 {stageIndex + 1}</span>
-                            {stage.tasks.length > 1 && <span>并行 {stage.tasks.length}</span>}
-                          </div>
-                          <div className="space-y-2">
-                            {stage.tasks.map((task) => (
-                              <TaskCard
-                                key={task.id}
-                                task={task}
-                                agents={agents}
-                                taskByKey={taskByKey}
-                                taskJob={findTaskJob(task, group.jobs)}
-                                locateTarget={resolveTaskLocateTarget(task, group.jobs, messageIds)}
-                                expanded={expandedTaskIds.has(task.id)}
-                                onToggleExpand={() => toggleTaskDetail(task.id)}
-                                onLocate={onLocate}
-                                onRetryJob={onRetryJob}
-                              />
-                            ))}
-                          </div>
-                        </div>
+                  <ol
+                    key={activeCollaboration.id}
+                    ref={taskListRef}
+                    className={cn("space-y-2 overflow-x-hidden overflow-y-auto", scrollable && "-mr-2.5 pr-2.5")}
+                    aria-label="协作任务依赖顺序"
+                  >
+                    {stages.flatMap((stage, stageIndex) => stage.tasks.map((task) => (
+                      <li key={task.id}>
+                        <TaskCard
+                          task={task}
+                          stageNumber={stageIndex + 1}
+                          parallelCount={stage.tasks.length}
+                          agents={agents}
+                          taskByKey={taskByKey}
+                          taskJob={findTaskJob(task, group.jobs)}
+                          locateTarget={resolveTaskLocateTarget(task, group.jobs, messageIds)}
+                          onLocate={onLocate}
+                          onRetryJob={onRetryJob}
+                        />
                       </li>
-                    ))}
+                    )))}
                   </ol>
                 )}
               </div>
@@ -636,7 +616,7 @@ export function GroupDetails({
                       <MemberIdentity name={agent.name} role={agent.model || agent.defaultModel || "默认模型"} avatar={agent.avatar} />
                       {running.has(id)
                         ? <Spinner className="ml-auto size-4 text-muted-foreground" aria-label={`${agent.name}执行中`} />
-                        : <AtSign className="ml-auto size-4 text-muted-foreground opacity-0 group-hover/person:opacity-100 group-focus-visible/person:opacity-100" aria-hidden="true" />}
+                        : <AtSign className="ml-auto size-4 text-mention opacity-0 group-hover/person:opacity-100 group-focus-visible/person:opacity-100" aria-hidden="true" />}
                     </Button>
                   </li>
                 );

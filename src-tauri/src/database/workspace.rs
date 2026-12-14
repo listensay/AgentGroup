@@ -120,15 +120,14 @@ pub(crate) struct Workspace {
     pub(super) selected: Option<String>,
     pub(super) messages: Vec<Message>,
     pub(super) collaborations: Vec<Collaboration>,
-    pub(super) dark: bool,
     pub(super) imported: bool,
 }
 
 pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Workspace> {
-    let (selected, dark, imported) = tx.query_row(
-        "SELECT selected, dark, imported FROM preferences WHERE id=1",
+    let (selected, imported) = tx.query_row(
+        "SELECT selected, imported FROM preferences WHERE id=1",
         [],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?)),
     )?;
     let projects = collect_rows(
         tx,
@@ -370,7 +369,6 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
         selected,
         messages,
         collaborations,
-        dark,
         imported,
     })
 }

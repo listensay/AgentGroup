@@ -78,12 +78,12 @@ test("one click opens the corresponding Diff without an inline preview and closi
   await dialog.waitFor({ state: "detached" });
 });
 
-test("深色主题下评审两栏保持白底，语法与行内高亮保留代码原文", async (context) => {
+test("系统深色模式下评审两栏保持白底，语法与行内高亮保留代码原文", async (context) => {
   const { page, files, dialog } = await openChat(context);
+  await page.emulateMedia({ colorScheme: "dark" });
   const before = '  const title = "<old>";';
   const after = '  const title = "<new>";';
   await page.evaluate((diff) => {
-    document.documentElement.classList.add("dark");
     const desktop = window.__TAURI_INTERNALS__;
     const invoke = desktop.invoke;
     desktop.invoke = async (command, args) => command === "get_project_git_diff"

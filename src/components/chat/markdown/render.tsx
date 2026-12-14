@@ -1,6 +1,7 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 
+import { Checkbox } from "@/components/ui/checkbox";
 import type { AgentCatalog, AgentId } from "@/lib/chat";
 import { cn } from "@/lib/utils";
 import { MentionProvider } from "../mention-text";
@@ -27,7 +28,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           type="button"
           onClick={handleCopy}
           aria-label="复制代码"
-          className="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-caption text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
           <span>{copied ? "已复制" : "复制"}</span>
@@ -45,19 +46,19 @@ function renderHeading(level: number, text: string, key: string): ReactNode {
   switch (level) {
     case 1:
       return (
-        <h1 key={key} className="mt-4 mb-2 font-sans text-[1.25rem] leading-snug font-semibold tracking-normal text-chat-foreground first:mt-0">
+        <h1 key={key} className="mt-4 mb-2 font-sans text-body leading-snug font-bold tracking-normal text-chat-foreground first:mt-0">
           {content}
         </h1>
       );
     case 2:
       return (
-        <h2 key={key} className="mt-3.5 mb-1.5 font-sans text-[1.125rem] leading-snug font-semibold tracking-normal text-chat-foreground first:mt-0">
+        <h2 key={key} className="mt-3.5 mb-1.5 font-sans text-body leading-snug font-semibold tracking-normal text-chat-foreground first:mt-0">
           {content}
         </h2>
       );
     case 3:
       return (
-        <h3 key={key} className="mt-3 mb-1.5 font-sans text-[1.0625rem] leading-snug font-semibold tracking-normal text-chat-foreground first:mt-0">
+        <h3 key={key} className="mt-3 mb-1.5 font-sans text-body leading-snug font-semibold tracking-normal text-chat-foreground first:mt-0">
           {content}
         </h3>
       );
@@ -109,16 +110,7 @@ function renderBlocks(blocks: Block[], keyPrefix: string): ReactNode[] {
               if (item.checked !== null) {
                 return (
                   <li key={itemKey} className="-ml-5 flex list-none items-start gap-2">
-                    <span
-                      aria-hidden="true"
-                      className={`mt-1 inline-flex size-4 shrink-0 items-center justify-center rounded-sm border text-[11px] leading-none ${
-                        item.checked
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-separator bg-background"
-                      }`}
-                    >
-                      {item.checked && <Check className="size-3" />}
-                    </span>
+                    <Checkbox checked={item.checked} disabled aria-label="任务完成状态" className="mt-1 disabled:cursor-default disabled:opacity-100" />
                     <div className="min-w-0 flex-1 space-y-1.5">{renderBlocks(item.blocks, itemKey)}</div>
                   </li>
                 );

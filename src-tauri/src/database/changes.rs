@@ -241,9 +241,6 @@ pub(crate) enum Change {
     CancelCollaboration {
         id: i64,
     },
-    SetTheme {
-        dark: bool,
-    },
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -408,9 +405,6 @@ pub(super) fn apply_change_with_dir(
         }
         Change::CancelCollaboration { id } => {
             collaboration::cancel_collaboration(tx, id)?;
-        }
-        Change::SetTheme { dark } => {
-            tx.execute("UPDATE preferences SET dark=? WHERE id=1", [dark])?;
         }
     }
     Ok(())

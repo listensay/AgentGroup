@@ -86,10 +86,6 @@ function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", !!workspace?.dark);
-  }, [workspace?.dark]);
-
-  useEffect(() => {
     pendingImagesRef.current = pendingImages;
   }, [pendingImages]);
 
@@ -477,7 +473,7 @@ function App() {
         <main className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1" ref={mainRef} tabIndex={-1}>
           {page === "settings" && (
             <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1 bg-card text-body-sm">
-              <SettingsPage navigation={navigation} dark={workspace.dark} onThemeChange={(dark) => void change({ type: "setTheme", dark })} updates={updates} />
+              <SettingsPage navigation={navigation} updates={updates} />
             </div>
           )}
           {page === "members" && (

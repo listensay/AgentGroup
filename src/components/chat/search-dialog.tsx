@@ -68,7 +68,7 @@ function renderHighlightedSnippet(text: string, terms: string[]): ReactNode {
   const parts = snippet.split(pattern);
   return parts.map((part, index) => (
     index % 2 === 1
-      ? <mark key={index} className="rounded-[3px] bg-sky-tint px-0.5 text-foreground dark:bg-primary/35 dark:text-foreground">{part}</mark>
+      ? <mark key={index} className="rounded-[3px] bg-specimen-blue px-0.5 text-mention inset-ring inset-ring-specimen-blue-border">{part}</mark>
       : <Fragment key={index}>{part}</Fragment>
   ));
 }
@@ -210,7 +210,7 @@ export function SearchDialog({
               aria-selected={effectiveScope === "all"}
               onClick={() => setScope("all")}
               className={cn(
-                "cursor-pointer rounded-sm px-2.5 py-1 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                "cursor-pointer rounded-sm px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
                 effectiveScope === "all"
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-interaction-hover hover:text-foreground",
@@ -224,7 +224,7 @@ export function SearchDialog({
               aria-selected={effectiveScope === "current"}
               onClick={() => setScope("current")}
               className={cn(
-                "cursor-pointer rounded-sm px-2.5 py-1 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                "cursor-pointer rounded-sm px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
                 effectiveScope === "current"
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-interaction-hover hover:text-foreground",

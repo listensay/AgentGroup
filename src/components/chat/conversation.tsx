@@ -1,6 +1,6 @@
 import { Fragment, Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Check, ChevronRight, Copy, ExternalLink, ImageOff, MessageSquare, Reply } from "lucide-react";
+import { Check, ChevronRight, Copy, ExternalLink, ImageOff, MessageSquare, Reply, RotateCcw, Trash2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -13,6 +13,7 @@ import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Message as MessageRow, MessageAvatar, MessageContent, MessageFooter } from "@/components/ui/message";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   SELF_NAME,
   conversationEntries,
@@ -131,13 +132,13 @@ function TerminalPanel({ jobId, active, label }: { jobId: number; active: boolea
   const [actionsContainer, setActionsContainer] = useState<HTMLDivElement | null>(null);
   useEffect(() => { setOpen(active); }, [active]);
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="group/terminal mt-1 mb-2.5 w-full min-w-0">
+    <Collapsible open={open} onOpenChange={setOpen} className="group/terminal ml-2.5 mt-4 w-full min-w-0">
       <div className="flex flex-wrap items-center gap-2">
         <CollapsibleTrigger asChild>
           <button
             type="button"
             aria-label={label}
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm text-sm leading-none font-medium text-chat-muted transition-colors hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-4 focus-visible:outline-ring"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm leading-none font-medium text-chat-muted transition-colors hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-4 focus-visible:outline-ring"
           >
             <span>终端</span>
             <ChevronRight aria-hidden="true" className="size-4 shrink-0 transition-transform duration-150 group-data-[state=open]/terminal:rotate-90" />
@@ -249,9 +250,27 @@ function JobActivity({ job, name, avatar, model, badgeVariant, highlighted, onRe
       metadata={<MessageMetadata name={name} model={model} badgeVariant={badgeVariant}>
           {job.status === "failed" && <span>执行失败</span>}
         </MessageMetadata>}
-      actions={job.status === "failed" && <div className="flex flex-wrap gap-2 px-3">
-          {job.error !== "前序任务执行失败，后续任务已停止" && <Button type="button" size="sm" variant="outline" className="h-8 px-2" disabled={busy} aria-label={`重试 ${name} 的回复`} onClick={() => void run(() => onRetry(job.id))}>重试</Button>}
-          <Button type="button" size="sm" variant="ghost" className="h-8 px-2" disabled={busy} aria-label={`移除 ${name} 的失败任务`} onClick={() => void run(() => onDismissJob(job.id))}>移除</Button>
+      actions={job.status === "failed" && <div className="flex gap-1 px-3">
+          {job.error !== "前序任务执行失败，后续任务已停止" && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button type="button" size="icon-sm" variant="ghost" className="size-8" disabled={busy}
+                  aria-label={`重试 ${name} 的回复`} onClick={() => void run(() => onRetry(job.id))}>
+                  <RotateCcw className="size-3.5" aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>重试</TooltipContent>
+            </Tooltip>
+          )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" size="icon-sm" variant="ghost" className="size-8" disabled={busy}
+                aria-label={`移除 ${name} 的失败任务`} onClick={() => void run(() => onDismissJob(job.id))}>
+                <Trash2 className="size-3.5" aria-hidden="true" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>移除</TooltipContent>
+          </Tooltip>
         </div>}>
       {job.status === "queued" && <LoadingMarker label={`${name}加载中`}>加载中</LoadingMarker>}
       {job.status === "running" && <TerminalPanel jobId={job.id} active label={`${name}的终端`} />}
@@ -429,7 +448,7 @@ function ChatMessage({
         onClick={handleCopy}
         aria-label={copied ? "已复制消息" : "复制消息"}
         title={copied ? "已复制" : "复制"}
-        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-[12px] text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-caption text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
         <span>{copied ? "已复制" : "复制"}</span>
@@ -439,7 +458,7 @@ function ChatMessage({
         onClick={() => onQuote(message)}
         aria-label="引用回复"
         title="引用回复"
-        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-[12px] text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-xs px-1.5 text-caption text-chat-muted transition-colors hover:bg-interaction-hover hover:text-chat-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <Reply className="size-3.5" aria-hidden="true" />
         <span>引用</span>
@@ -466,10 +485,10 @@ function ChatMessage({
                 onClick={() => onLocateMessage(quotedMessage.id)}
                 aria-label={`定位到${quotedMessage.authorName ?? SELF_NAME}的消息`}
                 className={cn(
-                  "mb-2 block w-full cursor-pointer rounded-sm border-l-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  "mb-2 block w-full cursor-pointer rounded-sm px-2.5 py-1.5 my-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
                   own
-                    ? "border-white/70 bg-white/15 text-primary-foreground hover:bg-white/20"
-                    : "border-primary/60 bg-black/[0.04] text-chat-foreground hover:bg-black/[0.07]",
+                    ? "bg-white/20 text-primary-foreground hover:bg-white/20"
+                    : "bg-black/[0.04] text-chat-foreground hover:bg-black/[0.07]",
                 )}
               >
                 <span className={cn("block truncate text-[12px] font-medium", own ? "text-white/95" : "text-chat-foreground")}>
