@@ -153,6 +153,7 @@ pub(super) fn set_members(tx: &Transaction<'_>, group_id: &str, members: &[Strin
 }
 
 pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent) -> DbResult<()> {
+    crate::cli::adapter(&agent.cli)?;
     if agent.avatar.is_some_and(|avatar| !(1..=100).contains(&avatar)) {
         return Err("头像无效".into());
     }
@@ -235,6 +236,8 @@ pub(crate) enum Change {
     RetryJob {
         id: i64,
     },
+    RestartJob { id: i64 },
+    CancelRetry { id: i64 },
     DismissJob {
         id: i64,
     },
@@ -386,13 +389,9 @@ pub(super) fn apply_change_with_dir(
             &attachments,
             quote_id.as_deref(),
         )?,
-        Change::RetryJob { id } => {
-            changed(tx.execute(
-                "UPDATE reply_jobs SET status='queued',error=NULL WHERE id=? AND status='failed'",
-                [id],
-            )?)?;
-            collaboration::on_retry_job(tx, id)?;
-        }
+        Change::RetryJob { id } => crate::replies::requeue(tx, id, false)?,
+        Change::RestartJob { id } => crate::replies::requeue(tx, id, true)?,
+        Change::CancelRetry { id } => crate::replies::cancel_retry(tx, id)?,
         Change::DismissJob { id } => {
             let links = collaboration::job_collaboration_links(tx, id)?;
             changed(tx.execute(
@@ -402,6 +401,7 @@ pub(super) fn apply_change_with_dir(
             if let Some((collab_id, task_id)) = links {
                 collaboration::after_dismiss_job(tx, collab_id, task_id)?;
             }
+            crate::replies::stop_orphaned_dependents(tx)?;
         }
         Change::CancelCollaboration { id } => {
             collaboration::cancel_collaboration(tx, id)?;

@@ -9,7 +9,9 @@ AgentGroup 是一款桌面 AI 群聊应用。每个项目关联一个本机目�
 | 项目与群组 | 选择本机目录创建项目，在项目下填写需求创建群组。群助手AI 自动生成群名，支持搜索、编辑、删除和群组置顶 |
 | Bot管理 | 新增或编辑 Bot，设置头像、名称和职责，绑定 Codex CLI、Claude Code CLI 或 Agy CLI，可选择本机 CLI 提供的模型。内置 100 个头像，默认 Bot 首次使用时随机分配 |
 | 群聊 | 需求默认交给策划，使用 `@Bot名称` 可指定回复者，提及以标签显示。内置和自定义 Bot 可按群内职责相互派发任务，群助手 AI 仅负责命名。草稿按群组保存 |
-| 回复队列 | 同一请求中待执行的任务按 Bot 去重，支持多轮返工和复核，返工次数不限。派发失败时保留已完成的回复和终端记录。Bot 加载状态显示在名字下方，支持重试或移除失败任务 |
+| 回复队列 | 同一请求中待执行的任务按 Bot 去重，支持多轮返工和复核。区分排队、执行、等待依赖、等待重试、失败和中断状态，保留已完成的回复和终端记录 |
+| 任务恢复 | 在侧栏定位中断任务。原 CLI 会话可用时，选择「继续」接续进度，或确认「重新执行」从头处理当前任务。中断的协作支持补充要求后继续 |
+| 自动重试 | 可恢复的任务遇到临时网络故障、上游错误或限流时，最多自动重试 3 次。等待期间可立即重试或停止重试，重启应用后保留重试安排 |
 | CLI 终端 | 在 Bot 聊天气泡中操作 CLI，保留终端颜色、代码和 diff 高亮，支持输入与停止执行。执行失败后停止本次请求的后续任务 |
 | 设置 | 检测本机 CLI 的安装状态，检查软件更新并查看更新记录 |
 | 软件更新 | 启动后及每 6 小时检查 GitHub 正式版本，有更新时在设置菜单显示蓝点。选择「更新并重启」后自动下载、校验签名、安装并重启，支持手动检查和查看更新记录 |
@@ -66,6 +68,6 @@ npm run build
 | `src/components/chat/` | 项目导航、Bot管理和对话界面 |
 | `src/lib/workspace.ts` | 桌面 IPC、工作区刷新与草稿保存 |
 | `src/components/ui/`、`src/index.css` | 界面组件、Tailwind 入口与主题变量 |
-| `src-tauri/src/schema.sql`、`src-tauri/src/database.rs` | SQLite 表结构和工作区读写 |
-| `src-tauri/src/replies.rs`、`src-tauri/src/environment.rs` | 回复调度、CLI 执行、环境与模型检测 |
+| `src-tauri/src/schema.sql`、`src-tauri/src/database/` | SQLite 表结构和工作区读写 |
+| `src-tauri/src/replies/`、`src-tauri/src/cli.rs`、`src-tauri/src/environment.rs` | 回复调度、会话恢复、CLI 适配、环境与模型检测 |
 | `src-tauri/tauri.conf.json` | 桌面窗口与打包配置 |

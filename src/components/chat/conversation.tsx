@@ -1,6 +1,6 @@
 import { Fragment, Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Check, ChevronRight, Copy, ExternalLink, ImageOff, MessageSquare, Reply, RotateCcw, Trash2 } from "lucide-react";
+import { Check, ChevronRight, Copy, ExternalLink, ImageOff, MessageSquare, Reply, Trash2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -16,6 +16,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   SELF_NAME,
+  type RunJobAction,
   conversationEntries,
   dayLabel,
   messageExcerpt,
@@ -28,12 +29,13 @@ import {
   type ReplyJob,
 } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
-import { cliName } from "@/lib/cli";
+import { useCliName } from "@/lib/cli";
 import { cn } from "@/lib/utils";
 import { readMessageAttachmentUrl } from "@/lib/workspace";
 import { Composer, type ComposerProps } from "./composer";
 import { usePendingAction } from "./dialogs";
 import { Avatar } from "./identity";
+import { JobControls, JobStatus } from "./job-controls";
 import { MarkdownContent } from "./markdown";
 import { MentionText } from "./mention-text";
 
@@ -186,7 +188,7 @@ function AvatarMenu({ name, avatar, onMention }: { name: string; avatar?: number
 }
 
 interface JobActions {
-  onRetry: (id: number) => Promise<boolean>;
+  onRetry: RunJobAction;
   onDismissJob: (id: number) => Promise<boolean>;
 }
 
@@ -243,39 +245,35 @@ function JobActivity({ job, name, avatar, model, badgeVariant, highlighted, onRe
   job: ReplyJob; name: string; avatar?: number | null; model: string; badgeVariant: RoleBadgeVariant; highlighted?: boolean;
 }) {
   const { busy, run } = usePendingAction();
-  const terminal = job.status === "running" || job.status === "failed" && job.error !== "前序任务执行失败，后续任务已停止";
+  const stopped = job.status === "failed" || job.status === "interrupted";
+  const retrying = job.status === "retrying";
+  const waiting = job.status === "waiting";
   return (
     <ConversationMessage status={job.status} jobId={job.id} highlighted={highlighted} avatar={<Avatar avatar={avatar} className="size-[34px]" />}
-      terminal={terminal && job.status === "failed" ? <TerminalPanel jobId={job.id} active={false} label={`${name}的终端`} /> : undefined}
+      terminal={(stopped || retrying) && <TerminalPanel jobId={job.id} active={false} label={`${name}的终端`} />}
       metadata={<MessageMetadata name={name} model={model} badgeVariant={badgeVariant}>
-          {job.status === "failed" && <span>执行失败</span>}
-        </MessageMetadata>}
-      actions={job.status === "failed" && <div className="flex gap-1 px-3">
-          {job.error !== "前序任务执行失败，后续任务已停止" && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button type="button" size="icon-sm" variant="ghost" className="size-8" disabled={busy}
-                  aria-label={`重试 ${name} 的回复`} onClick={() => void run(() => onRetry(job.id))}>
-                  <RotateCcw className="size-3.5" aria-hidden="true" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>重试</TooltipContent>
-            </Tooltip>
-          )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button type="button" size="icon-sm" variant="ghost" className="size-8" disabled={busy}
-                aria-label={`移除 ${name} 的失败任务`} onClick={() => void run(() => onDismissJob(job.id))}>
-                <Trash2 className="size-3.5" aria-hidden="true" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>移除</TooltipContent>
-          </Tooltip>
-        </div>}>
-      {job.status === "queued" && <LoadingMarker label={`${name}加载中`}>加载中</LoadingMarker>}
+        <JobStatus job={job} />
+        {!!job.retryCount && !waiting && <span>第 {job.retryCount} 次重试</span>}
+      </MessageMetadata>}
+      actions={(stopped || retrying || waiting) && <div className="flex flex-wrap items-center gap-1 px-3">
+        <JobControls job={job} onAction={onRetry} />
+        {!retrying && <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" size="icon-sm" variant="ghost" className="size-8" disabled={busy}
+              aria-label={`移除 ${name} 的任务`} onClick={() => void run(() => onDismissJob(job.id))}>
+              <Trash2 className="size-3.5" aria-hidden="true" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>移除</TooltipContent>
+        </Tooltip>}
+      </div>}>
       {job.status === "running" && <TerminalPanel jobId={job.id} active label={`${name}的终端`} />}
-      {job.status === "failed" && <Bubble variant="secondary">
-        <BubbleContent className="border-0"><p role="alert" className="whitespace-pre-wrap wrap-anywhere text-destructive">{job.error ?? "执行失败"}</p></BubbleContent>
+      {(stopped || retrying) && job.error && <Bubble variant="secondary">
+        <BubbleContent className="border-0">
+          <p role={retrying ? "status" : "alert"} className={cn("whitespace-pre-wrap wrap-anywhere", job.status === "failed" && "text-destructive")}>
+            {job.error}
+          </p>
+        </BubbleContent>
       </Bubble>}
     </ConversationMessage>
   );
@@ -555,6 +553,7 @@ export function Conversation({
   const [imagePreview, setImagePreview] = useState<{ attachment: MessageAttachment; url: string } | null>(null);
   const roleBadges = buildRoleBadgeMap(agents);
   const entries = conversationEntries(messages, group.jobs);
+  const cliName = useCliName();
   const mentionAgents = { ...agents };
   const mentionMembers = new Set(group.members);
   for (const message of messages) {

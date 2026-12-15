@@ -16,6 +16,7 @@ use tokio::{
 };
 
 use crate::{
+    cli::{self, Driver},
     database::{Database, WorkbenchLease},
     workbench::{Workbench, session_directory},
 };
@@ -474,7 +475,8 @@ pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
 pub(crate) async fn detect_cli_environment() -> Result<BTreeMap<&'static str, CliStatus>, String> {
     let environment = cli_environment().await?;
     let mut report = BTreeMap::new();
-    for name in ["codex", "claude", "agy"] {
+    for adapter in cli::ADAPTERS {
+        let name = adapter.name;
         let status = if environment.command(name).is_ok() {
             CliStatus::Installed
         } else if environment.complete {
@@ -497,11 +499,10 @@ pub(crate) async fn get_cli_models(app: AppHandle, cli: String, member_id: Optio
         Some(id) => Workbench::member(&app, &id, &cli)?,
         None => Workbench::open(session.path().join("profile"), &cli).map_err(|e| e.to_string())?,
     };
-    match cli.as_str() {
-        "codex" => codex_models(&bench, session.path(), workbench_lease.as_ref()).await,
-        "claude" => claude_models(&bench).await,
-        "agy" => agy_models(&bench, session.path(), workbench_lease.as_ref()).await,
-        _ => Err(format!("Unsupported CLI: {cli}")),
+    match bench.adapter.driver {
+        Driver::Codex => codex_models(&bench, session.path(), workbench_lease.as_ref()).await,
+        Driver::Claude => claude_models(&bench).await,
+        Driver::Agy => agy_models(&bench, session.path(), workbench_lease.as_ref()).await,
     }
 }
 
@@ -562,7 +563,7 @@ async fn codex_models(
     .ok()
     .and_then(Result::ok);
     if let Some(environment) = environment
-        && let Ok(mut command) = environment.command("codex")
+        && let Ok(mut command) = environment.command(bench.adapter.name)
     {
         bench.configure(&mut command, session);
         command.args(["debug", "models"]);
@@ -674,22 +675,23 @@ impl<'a> DefaultModelResolver<'a> {
     pub(crate) fn resolve(&mut self, member_id: &str, cli: &str) -> Option<String> {
         let valid_member =
             !member_id.is_empty() && member_id.bytes().all(|b| b.is_ascii_alphanumeric());
-        match cli {
-            "codex" => {
+        let adapter = cli::adapter(cli).ok()?;
+        match adapter.driver {
+            Driver::Codex => {
                 if valid_member {
                     let dir = self
                         .data_dir
                         .join("workbenches")
                         .join(member_id)
-                        .join("codex")
-                        .join(".codex");
+                        .join(adapter.name)
+                        .join(adapter.config);
                     if let Some(model) = read_codex_model(&dir) {
                         return Some(model);
                     }
                 }
                 self.host_codex_model()
             }
-            "claude" => {
+            Driver::Claude => {
                 if let Some(model) = self.env_claude_model() {
                     return Some(model);
                 }
@@ -698,8 +700,8 @@ impl<'a> DefaultModelResolver<'a> {
                         .data_dir
                         .join("workbenches")
                         .join(member_id)
-                        .join("claude")
-                        .join(".claude");
+                        .join(adapter.name)
+                        .join(adapter.config);
                     if let Ok(settings) = claude_settings(&dir) {
                         let env_model = settings
                             .env
@@ -780,7 +782,7 @@ async fn agy_models(
     session: &Path,
     workbench_lease: Option<&WorkbenchLease>,
 ) -> Result<CliModelReport, String> {
-    let mut command = cli_environment().await?.command("agy")?;
+    let mut command = cli_environment().await?.command(bench.adapter.name)?;
     bench.configure(&mut command, session);
     command.arg("models");
     let output = run_probe_command(command, Duration::from_secs(15), workbench_lease)

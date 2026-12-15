@@ -1,11 +1,20 @@
-export const cliTools = [
-  { command: "codex", name: "Codex CLI" },
-  { command: "claude", name: "Claude Code CLI" },
-  { command: "agy", name: "Agy CLI" },
-] as const;
+import { createContext, useContext } from "react";
 
-export type CliId = (typeof cliTools)[number]["command"];
+export type CliId = string;
 
-export function cliName(id: CliId) {
-  return cliTools.find((tool) => tool.command === id)?.name ?? id;
+export interface CliTool {
+  command: CliId;
+  name: string;
+  mcpFormat: string;
+}
+
+export const CliTools = createContext<readonly CliTool[]>([]);
+
+export function useCliTools() {
+  return useContext(CliTools);
+}
+
+export function useCliName() {
+  const tools = useCliTools();
+  return (id: CliId) => tools.find((tool) => tool.command === id)?.name ?? id;
 }

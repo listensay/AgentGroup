@@ -3,6 +3,8 @@ mod parser;
 mod progress;
 mod prompt;
 mod queue;
+mod retry;
+mod session;
 mod submit;
 
 use std::{
@@ -23,6 +25,7 @@ use crate::{
 pub(crate) use executor::generate_group_name;
 pub(crate) use parser::mention_assignments;
 pub(crate) use queue::{ReplyQueue, stop_blocked_jobs};
+pub(crate) use retry::{cancel_retry, requeue, session_matches, stop_orphaned_dependents};
 
 pub(super) struct Job {
     pub(super) id: i64,
@@ -35,6 +38,8 @@ pub(super) struct Job {
     pub(super) prompt: String,
     pub(super) attachments: Vec<PathBuf>,
     pub(super) session_id: Option<String>,
+    pub(super) resume_input: Option<String>,
+    pub(super) resume_required: bool,
     pub(super) dispatcher_id: Option<String>,
     pub(super) collaboration_id: Option<i64>,
     pub(super) collaboration_task_id: Option<i64>,
@@ -59,15 +64,21 @@ pub(crate) async fn run(app: AppHandle) {
         }) {
             app.state::<Terminals>().prune(&jobs);
         }
-        match db.transaction(|tx| queue::claim_with_data_dir(tx, Some(db.data_dir()), &active)) {
-            Ok(Some(job)) => {
+        match db.transaction(|tx| {
+            // Read the next future deadline first so it cannot pass between claiming and sleeping.
+            let delay = retry::next_delay(tx)?;
+            let job = queue::claim_with_data_dir(tx, Some(db.data_dir()), &active)?;
+            Ok((job, delay))
+        }) {
+            Ok((Some(job), _)) => {
                 app.state::<Terminals>().remove(job.id);
                 let job = Arc::new(job);
                 let task = tasks.spawn(submit::handle_job(app.clone(), job.clone()));
                 active.insert(task.id(), job);
                 let _ = app.emit("workspace-changed", ());
             }
-            Ok(None) => tokio::select! {
+            Ok((None, delay)) => tokio::select! {
+                _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => (),
                 changed = changes.changed() => {
                     if changed.is_err() { break; }
                 }
@@ -107,9 +118,9 @@ mod tests {
 
     use super::{
         Job,
-        executor::configure_codex_command,
         parser::Reply,
         queue::{claim, stop_job_chain},
+        session::ReplySession,
         submit::save_reply,
     };
     use crate::{
@@ -255,81 +266,472 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn codex_command_supports_fresh_and_resume_invocations() {
-        let mut fresh = tokio::process::Command::new("codex");
-        configure_codex_command(
-            &mut fresh,
-            true,
-            Some("gpt-5.4"),
-            "实现功能",
-            None,
-            |cmd| {
-                cmd.args([
-                    "-c",
-                    "trust=true",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                ]);
-                Ok(())
-            },
-        )
-        .unwrap();
-        let fresh_args: Vec<String> = fresh
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            fresh_args,
-            vec![
-                "--no-daemon",
-                "-c",
-                "trust=true",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--model",
-                "gpt-5.4",
-                "--no-alt-screen",
-                "实现功能",
-            ],
-        );
+    fn write_codex_session(config: &std::path::Path, job: &Job, id: &str) -> DbResult<()> {
+        let sessions = config.join("sessions");
+        std::fs::create_dir_all(&sessions)?;
+        let metadata = serde_json::json!({
+            "type": "session_meta", "payload": {"id": id, "cwd": job.path, "source": "cli"}
+        });
+        std::fs::write(
+            sessions.join(format!("{id}.jsonl")),
+            format!("{metadata}\n"),
+        )?;
+        Ok(())
+    }
 
-        let mut resumed = tokio::process::Command::new("codex");
-        configure_codex_command(
-            &mut resumed,
-            true,
-            Some("gpt-5.4"),
-            "实现功能",
-            Some("sess-123"),
-            |cmd| {
-                cmd.args([
-                    "-c",
-                    "trust=true",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                ]);
+    #[test]
+    fn retry_resumes_the_same_job_after_restart_for_every_cli() -> DbResult<()> {
+        use crate::{database, reply_control, workbench::Workbench};
+        use tokio::process::Command;
+
+        for cli in ["codex", "claude", "agy"] {
+            let root = tempfile::tempdir()?;
+            let db = Database::open(root.path())?;
+            let job = db.transaction(|tx| {
+                setup_collab_group(tx, root.path())?;
+                tx.execute("UPDATE agents SET cli=? WHERE id='programmer'", [cli])?;
+                database::send_message(tx, "group", "@程序 修改首页标题")?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })?;
+            let control = tempfile::tempdir()?;
+            let bench = Workbench::open(root.path().join(cli), cli)?;
+            let mut session = ReplySession::open(&job, &bench, control.path())?;
+            let mut fresh = Command::new(cli);
+            session.configure(&mut fresh, cli == "codex", Some("test-model"), &[])?;
+            let args: Vec<_> = fresh
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert!(args.last().unwrap().contains("修改首页标题"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| matches!(*arg, "--resume" | "--conversation" | "resume"))
+            );
+            if cli == "codex" {
+                assert_eq!(args[0], "--no-daemon");
+                assert!(args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
+                assert!(args.ends_with(&["--model", "test-model", "--no-alt-screen", &job.prompt]));
+            }
+            assert!(session.poll(&db)?.is_none());
+            if cli == "codex" {
+                write_codex_session(&bench.config_dir, &job, "main-42")?;
+            } else {
+                reply_control::bind_session(control.path(), "main-42")?;
+            }
+            session.persist_on_exit(&db)?;
+            db.transaction(|tx| stop_job_chain(tx, &job, "执行已中断"))?;
+            drop(control);
+            drop(db);
+
+            let db = Database::open(root.path())?;
+            let retry = db.transaction(|tx| {
+                database::apply_change(tx, database::Change::RetryJob { id: job.id })?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })?;
+            assert_eq!(retry.id, job.id);
+            assert_eq!(retry.session_id, Some(format!("{cli}:main-42")));
+            let control = tempfile::tempdir()?;
+            let mut session = ReplySession::open(&retry, &bench, control.path())?;
+            let mut resumed = Command::new(cli);
+            session.configure(&mut resumed, cli == "codex", Some("test-model"), &[])?;
+            let args: Vec<_> = resumed
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert!(!args.iter().any(|arg| arg.contains("修改首页标题")));
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--model", "test-model"])
+            );
+            match cli {
+                "codex" => {
+                    assert!(args.starts_with(&["resume", "--no-daemon"]));
+                    assert!(args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
+                    assert!(args.ends_with(&["--no-alt-screen", "main-42", "继续"]));
+                }
+                "claude" => assert!(args.ends_with(&["--resume", "main-42", "继续"])),
+                "agy" => {
+                    let (prompt, options) = args.split_last().unwrap();
+                    assert!(options.ends_with(&[
+                        "--conversation",
+                        "main-42",
+                        "--prompt-interactive"
+                    ]));
+                    assert!(prompt.starts_with("继续\n"));
+                    assert!(prompt.contains("agentgroup_reply.finish_reply"));
+                }
+                _ => unreachable!(),
+            }
+            if cli != "codex" {
+                assert_eq!(
+                    reply_control::session_id(control.path()).as_deref(),
+                    Some("main-42")
+                );
+            }
+            reply_control::record_failure(control.path(), "再次中断")?;
+            let failure = session.poll(&db).err().unwrap();
+            assert_eq!(failure.to_string(), "再次中断");
+            session.persist_on_exit(&db)?;
+            let next = db.transaction(|tx| {
+                stop_job_chain(tx, &retry, "再次中断")?;
+                database::apply_change(tx, database::Change::RetryJob { id: retry.id })?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })?;
+            assert_eq!(next.session_id, retry.session_id);
+            let next_control = tempfile::tempdir()?;
+            let mut next_session = ReplySession::open(&next, &bench, next_control.path())?;
+            assert!(next_session.poll(&db)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_502_recovers_the_same_turn_without_replaying_the_request() -> DbResult<()> {
+        use crate::{database, reply_control, workbench::Workbench};
+        use serde_json::json;
+        use std::io::Write;
+
+        for cli in ["codex", "claude", "agy"] {
+            let root = tempfile::tempdir()?;
+            let db = Database::open(root.path())?;
+            let job = db.transaction(|tx| {
+                setup_collab_group(tx, root.path())?;
+                tx.execute("UPDATE agents SET cli=? WHERE id='programmer'", [cli])?;
+                database::send_message(tx, "group", "@程序 修改标题")?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })?;
+            let bench = Workbench::open(root.path().join(cli), cli)?;
+            let control = tempfile::tempdir()?;
+            let mut session = ReplySession::open(&job, &bench, control.path())?;
+            if cli == "codex" {
+                write_codex_session(&bench.config_dir, &job, "original")?;
+                let mut file = std::fs::OpenOptions::new().append(true)
+                    .open(bench.config_dir.join("sessions/original.jsonl"))?;
+                for event in [
+                    json!({"type":"task_started","turn_id":"one"}),
+                    json!({"type":"error","turn_id":"one","message":"unexpected status 502"}),
+                    json!({"type":"task_complete","turn_id":"one","status":"failed"}),
+                ] {
+                    writeln!(file, "{}", json!({"type":"event_msg","payload":event}))?;
+                }
+            } else {
+                let event = if cli == "claude" {
+                    json!({"hook_event_name":"StopFailure","session_id":"original",
+                        "error":"server_error","error_details":"API Error: 502"})
+                } else {
+                    json!({"hookEventName":"Stop","conversationId":"original",
+                        "terminationReason":"ERROR","error":"HTTP 502","fullyIdle":true})
+                };
+                reply_control::handle_hook(control.path(), &event)?;
+            }
+            let failure = session.poll(&db).err().unwrap();
+            let retry = db.transaction(|tx| {
+                super::retry::handle_execution_error(tx, &job, failure.as_ref())?;
+                assert!(super::retry::next_delay(tx)?.is_some());
+                assert!(claim(tx, &HashMap::new())?.is_none());
+                tx.execute("UPDATE reply_jobs SET retry_at=0 WHERE id=?", [job.id])?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })?;
+            assert_eq!(retry.id, job.id);
+            let resumed = tempfile::tempdir()?;
+            let session = ReplySession::open(&retry, &bench, resumed.path())?;
+            let mut command = tokio::process::Command::new(cli);
+            session.configure(&mut command, false, None, &[])?;
+            let args: Vec<_> = command.as_std().get_args().map(|s| s.to_string_lossy()).collect();
+            assert!(args.iter().any(|arg| arg == "original"));
+            assert!(args.last().unwrap().starts_with("继续"));
+            assert!(!args.iter().any(|arg| arg.contains("修改标题")));
+            db.transaction(|tx| {
+                let local = std::io::Error::other(failure.to_string());
+                super::retry::handle_execution_error(tx, &retry, &local)?;
+                assert!(super::retry::next_delay(tx)?.is_none());
                 Ok(())
-            },
-        )
-        .unwrap();
-        let resumed_args: Vec<String> = resumed
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_does_not_resume_a_session_from_another_project_directory() -> DbResult<()> {
+        use crate::{database, reply_control, workbench::Workbench};
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        let first = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            tx.execute("UPDATE agents SET cli='agy' WHERE id='programmer'", [])?;
+            database::send_message(tx, "group", "@程序 修改标题")?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        let bench = Workbench::open(root.path().join("bench"), "agy")?;
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&first, &bench, control.path())?;
+        reply_control::bind_session(control.path(), "original")?;
+        session.persist_on_exit(&db)?;
+        let other = tempfile::tempdir()?;
+        let retry = db.transaction(|tx| {
+            stop_job_chain(tx, &first, "执行已中断")?;
+            database::apply_change(
+                tx,
+                database::Change::SaveProject {
+                    id: Some("project".into()),
+                    name: "其他目录".into(),
+                    path: other.path().to_string_lossy().into_owned(),
+                },
+            )?;
+            database::apply_change(tx, database::Change::RetryJob { id: first.id })?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        let control = tempfile::tempdir()?;
+        assert!(ReplySession::open(&retry, &bench, control.path()).is_err());
+        let fresh = db.transaction(|tx| {
+            stop_job_chain(tx, &retry, "原会话目录不匹配")?;
+            database::apply_change(tx, database::Change::RestartJob { id: retry.id })?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        let session = ReplySession::open(&fresh, &bench, control.path())?;
+        let mut command = tokio::process::Command::new("agy");
+        session.configure(&mut command, false, None, &[])?;
+        assert!(
+            !command
+                .as_std()
+                .get_args()
+                .any(|arg| arg == "--conversation")
+        );
+        assert!(
+            command
+                .as_std()
+                .get_args()
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("修改标题")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_resumes_only_the_interrupted_collaboration_task() -> DbResult<()> {
+        use crate::{database, reply_control, workbench::Workbench};
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        let first = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            tx.execute("UPDATE agents SET cli='claude' WHERE id='tester'", [])?;
+            database::send_message(tx, "group", "@程序 @测试 检查首页")?;
+            let plan = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &plan,
+                "已完成调整\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"测试\",\"task\":\"验证首页\"},{\"id\":\"T2\",\"bot\":\"测试\",\"task\":\"验证详情页\",\"depends_on\":[\"T1\"]}]}\n```",
+            )??;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(first.agent_id, "tester");
+        let bench = Workbench::open(root.path().join("bench"), "claude")?;
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&first, &bench, control.path())?;
+        reply_control::bind_session(control.path(), "first-step")?;
+        session.persist_on_exit(&db)?;
+        let follow_up = "已更新页面，请继续验证移动端";
+        let next = db.transaction(|tx| {
+            stop_job_chain(tx, &first, "执行已中断")?;
+            database::send_message(tx, "group", follow_up)?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(next.collaboration_task_id, first.collaboration_task_id);
+        assert_eq!(next.session_id.as_deref(), Some("claude:first-step"));
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&next, &bench, control.path())?;
+        let mut command = tokio::process::Command::new("claude");
+        session.configure(&mut command, false, None, &[])?;
+        let args: Vec<_> = command
             .as_std()
             .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
+            .map(|arg| arg.to_str().unwrap())
             .collect();
+        assert!(args.ends_with(&["--resume", "first-step", follow_up]));
+        let settings = args[args.iter().position(|arg| *arg == "--settings").unwrap() + 1];
+        let settings: serde_json::Value = serde_json::from_str(settings)?;
+        assert!(settings["hooks"]["UserPromptSubmit"].is_array());
+        session.persist_on_exit(&db)?;
+        let interrupt_and_retry = |job: &Job| {
+            db.transaction(|tx| {
+                stop_job_chain(tx, job, "再次中断")?;
+                database::apply_change(tx, database::Change::RetryJob { id: job.id })?;
+                Ok(claim(tx, &HashMap::new())?.unwrap())
+            })
+        };
+        let pending = interrupt_and_retry(&next)?;
+        assert_eq!(pending.resume_input.as_deref(), Some(follow_up));
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&pending, &bench, control.path())?;
+        reply_control::mark_input_received(control.path())?;
+        session.persist_on_exit(&db)?;
+        let retry = interrupt_and_retry(&pending)?;
+        assert!(retry.resume_input.is_none());
+        let control = tempfile::tempdir()?;
+        let session = ReplySession::open(&retry, &bench, control.path())?;
+        let mut command = tokio::process::Command::new("claude");
+        session.configure(&mut command, false, None, &[])?;
+        assert_eq!(command.as_std().get_args().last().unwrap(), "继续");
+        db.transaction(|tx| {
+            finish_collab_job(tx, &retry, "首页验证完成")??;
+            let downstream = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(downstream.agent_id, retry.agent_id);
+            assert_ne!(
+                downstream.collaboration_task_id,
+                retry.collaboration_task_id
+            );
+            assert!(downstream.session_id.is_none());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_v12_keeps_the_planner_session_and_only_sends_the_new_message() -> DbResult<()> {
+        use crate::{attachments, database, workbench::Workbench};
+
+        let root = tempfile::tempdir()?;
+        let bench = Workbench::open(root.path().join("bench"), "codex")?;
+        let db = Database::open(root.path())?;
+        let first = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            database::send_message(tx, "group", "@程序 @测试 原始协作需求")?;
+            let job = claim(tx, &HashMap::new())?.unwrap();
+            assert!(job.collaboration_task_id.is_none());
+            tx.execute_batch(
+                "ALTER TABLE reply_jobs DROP COLUMN session_dir;
+                 ALTER TABLE reply_jobs DROP COLUMN session_message_id;
+                 UPDATE reply_jobs SET session_id='legacy-planner';
+                 PRAGMA user_version=12;",
+            )?;
+            Ok(job)
+        })?;
+        write_codex_session(&bench.config_dir, &first, "legacy-planner")?;
+        drop(db);
+        let db = Database::open(root.path())?;
+        let png = [
+            0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        let image = attachments::save_bytes(root.path(), "示例.png", Some("image/png"), &png)?;
+        let next = db.transaction(|tx| {
+            let (dir, message): (String, String) = tx.query_row(
+                "SELECT session_dir,session_message_id FROM reply_jobs WHERE id=?",
+                [first.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(std::path::Path::new(&dir), root.path());
+            assert_eq!(message, first.request_id);
+            database::send_message_with_options(
+                tx,
+                Some(root.path()),
+                "group",
+                "继续，按新图调整",
+                &[image],
+                Some(&first.request_id),
+            )?;
+            Ok(super::queue::claim_with_data_dir(tx, Some(root.path()), &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(next.session_id.as_deref(), Some("legacy-planner"));
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&next, &bench, control.path())?;
+        let mut command = tokio::process::Command::new("codex");
+        session.configure(&mut command, false, None, &[])?;
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(args[0], "resume");
+        assert_eq!(args[args.len() - 2], "legacy-planner");
         assert_eq!(
-            resumed_args,
-            vec![
-                "resume",
-                "--no-daemon",
-                "-c",
-                "trust=true",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--model",
-                "gpt-5.4",
-                "--no-alt-screen",
-                "sess-123",
-                "继续",
-            ],
+            args.iter()
+                .filter(|arg| arg.starts_with("--image="))
+                .count(),
+            1
         );
+        let prompt = args.last().unwrap();
+        assert!(prompt.starts_with("继续，按新图调整"));
+        assert!(prompt.contains("引用消息（用户）"));
+        assert!(prompt.contains("示例.png"));
+        assert!(!prompt.contains("用户原始需求："));
+        use std::io::Write;
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(bench.config_dir.join("sessions/legacy-planner.jsonl"))?;
+        writeln!(
+            transcript,
+            "{}",
+            serde_json::json!({
+                "type":"event_msg","payload":{"type":"task_started","turn_id":"next-turn"}
+            })
+        )?;
+        session.persist_on_exit(&db)?;
+        let retry = db.transaction(|tx| {
+            stop_job_chain(tx, &next, "再次中断")?;
+            database::apply_change(tx, database::Change::RetryJob { id: next.id })?;
+            Ok(super::queue::claim_with_data_dir(tx, Some(root.path()), &HashMap::new())?.unwrap())
+        })?;
+        let control = tempfile::tempdir()?;
+        let session = ReplySession::open(&retry, &bench, control.path())?;
+        let mut command = tokio::process::Command::new("codex");
+        session.configure(&mut command, false, None, &[])?;
+        assert_eq!(command.as_std().get_args().last().unwrap(), "继续");
+        assert!(
+            !command
+                .as_std()
+                .get_args()
+                .any(|arg| arg.to_string_lossy().starts_with("--image="))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_codex_transcript_requires_an_explicit_restart() -> DbResult<()> {
+        use crate::{database, workbench::Workbench};
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        let job = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            database::send_message(tx, "group", "@程序 修改首页标题")?;
+            tx.execute("UPDATE reply_jobs SET session_id='missing'", [])?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        let bench = Workbench::open(root.path().join("bench"), "codex")?;
+        let control = tempfile::tempdir()?;
+        assert!(ReplySession::open(&job, &bench, control.path()).is_err());
+        let job = db.transaction(|tx| {
+            stop_job_chain(tx, &job, "原会话记录不可用")?;
+            database::apply_change(tx, database::Change::RestartJob { id: job.id })?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        let mut command = tokio::process::Command::new("codex");
+        let mut session = ReplySession::open(&job, &bench, control.path())?;
+        session.configure(&mut command, false, None, &[])?;
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(!args.iter().any(|arg| *arg == "resume"));
+        assert_eq!(args.last().unwrap().to_str(), Some(job.prompt.as_str()));
+        let stored = || {
+            db.transaction(|tx| {
+                Ok(tx.query_row(
+                    "SELECT session_id FROM reply_jobs WHERE id=?",
+                    [job.id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+        };
+        assert!(stored()?.is_none());
+        write_codex_session(&bench.config_dir, &job, "replacement")?;
+        assert!(session.poll(&db)?.is_none());
+        assert_eq!(stored()?.as_deref(), Some("codex:replacement"));
+        Ok(())
     }
 
     #[test]
@@ -1821,6 +2223,67 @@ mod tests {
     }
 
     #[test]
+    fn collaboration_retries_only_the_current_step_and_counts_actual_attempts() -> DbResult<()> {
+        use crate::database::{self, Change};
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        let first = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            tx.execute("UPDATE agents SET cli='agy' WHERE id='tester'", [])?;
+            database::send_message(tx, "group", "@程序 @测试 修改并验证标题")?;
+            let planner = claim(tx, &HashMap::new())?.unwrap();
+            finish_collab_job(
+                tx,
+                &planner,
+                "标题已修改\n```agentgroup-collab\n{\"action\":\"plan\",\"tasks\":[{\"id\":\"T1\",\"bot\":\"程序\",\"task\":\"修改标题\",\"status\":\"done\"},{\"id\":\"T2\",\"bot\":\"测试\",\"task\":\"验证标题\",\"depends_on\":[\"T1\"]},{\"id\":\"T3\",\"bot\":\"测试\",\"task\":\"验证详情\",\"depends_on\":[\"T2\"]}]}\n```",
+            )??;
+            let first = claim(tx, &HashMap::new())?.unwrap();
+            tx.execute(
+                "UPDATE reply_jobs SET session_id='agy:main',session_dir=?,session_message_id=? WHERE id=?",
+                params![first.path.to_string_lossy(), first.request_id, first.id],
+            )?;
+            super::retry::retry_or_stop(tx, &first, "HTTP 429")?;
+            Ok(first)
+        })?;
+        drop(db);
+        let reopened = Database::open(root.path())?;
+        reopened.transaction(|tx| {
+            let steps = || collaboration::load_tasks(tx, first.collaboration_id.unwrap());
+            let tasks = steps()?;
+            assert_eq!(tasks[0].status, "completed");
+            assert_eq!(tasks[1].status, "queued");
+            assert_eq!(tasks[1].attempt, 1);
+            assert_eq!(tasks[2].status, "waiting");
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            tx.execute("UPDATE reply_jobs SET retry_at=0 WHERE id=?", [first.id])?;
+            let second = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(second.id, first.id);
+            assert_eq!(second.session_id.as_deref(), Some("agy:main"));
+            assert_eq!(steps()?[1].attempt, 2);
+            super::retry::retry_or_stop(tx, &second, "HTTP 503")?;
+            database::apply_change(tx, Change::CancelRetry { id: first.id })?;
+            assert_eq!(steps()?[1].attempt, 2);
+            assert_eq!(steps()?[1].status, "failed");
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            database::apply_change(tx, Change::RetryJob { id: first.id })?;
+            let third = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(third.session_id, second.session_id);
+            assert_eq!(steps()?[1].attempt, 3);
+            finish_collab_job(tx, &third, "标题验证通过")??;
+            let next = claim(tx, &HashMap::new())?.unwrap();
+            assert_eq!(next.collaboration_task_id, Some(tasks[2].id));
+            assert!(next.session_id.is_none());
+            finish_collab_job(tx, &next, "详情验证通过")??;
+            assert!(steps()?.iter().all(|task| task.status == "completed"));
+            assert_eq!(group_messages(tx)?.len(), 4);
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_collaboration_recovers_on_reopen_and_resumes_from_failed_task() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
@@ -1912,7 +2375,7 @@ mod tests {
                 Some("bot-msg"),
             )?;
 
-            let job = super::queue::claim_with_data_dir(tx, Some(db.data_dir()), &HashMap::new())?.unwrap();
+            let mut job = super::queue::claim_with_data_dir(tx, Some(db.data_dir()), &HashMap::new())?.unwrap();
             assert_eq!(job.agent_id, "programmer");
             assert!(job.prompt.contains("引用消息（程序）："));
             assert!(job.prompt.contains("请确认报错堆栈细节"));
@@ -1922,15 +2385,10 @@ mod tests {
             assert_eq!(job.attachments, vec![expected_path.clone()]);
 
             let mut fresh = tokio::process::Command::new("codex");
-            super::executor::configure_codex_command_with_images(
-                &mut fresh,
-                true,
-                Some("gpt-5.4"),
-                &job.prompt,
-                None,
-                &job.attachments,
-                |_| Ok(()),
-            )?;
+            let control = tempfile::tempdir()?;
+            let bench = crate::workbench::Workbench::open(dir.path().join("bench"), "codex")?;
+            ReplySession::open(&job, &bench, control.path())?
+                .configure(&mut fresh, true, Some("gpt-5.4"), &[])?;
             let args: Vec<String> = fresh
                 .as_std()
                 .get_args()
@@ -1943,15 +2401,10 @@ mod tests {
             assert_eq!(args.last().unwrap(), &job.prompt);
 
             let mut resumed = tokio::process::Command::new("codex");
-            super::executor::configure_codex_command_with_images(
-                &mut resumed,
-                true,
-                Some("gpt-5.4"),
-                &job.prompt,
-                Some("sess-1"),
-                &job.attachments,
-                |_| Ok(()),
-            )?;
+            write_codex_session(&bench.config_dir, &job, "sess-1")?;
+            job.session_id = Some("sess-1".into());
+            ReplySession::open(&job, &bench, control.path())?
+                .configure(&mut resumed, true, Some("gpt-5.4"), &[])?;
             let resume_args: Vec<String> = resumed
                 .as_std()
                 .get_args()

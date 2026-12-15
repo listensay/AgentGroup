@@ -24,6 +24,8 @@ export interface CollaborationSummary {
   running: number;
   queued: number;
   waiting: number;
+  interrupted: number;
+  retrying: number;
   failed: number;
   cancelled: number;
   doneCount: number;
@@ -39,6 +41,8 @@ export interface StatusMeta {
 }
 
 export const COLLABORATION_STATUS_META: Record<CollaborationStatus, StatusMeta> = {
+  interrupted: { label: "已中断", variant: "orange" },
+  retrying: { label: "等待重试", variant: "secondary" },
   planning: { label: "规划中", variant: "blue" },
   active: { label: "进行中", variant: "blue" },
   completed: { label: "已完成", variant: "green" },
@@ -47,8 +51,10 @@ export const COLLABORATION_STATUS_META: Record<CollaborationStatus, StatusMeta> 
 };
 
 export const TASK_STATUS_META: Record<CollaborationTaskStatus, StatusMeta> = {
+  interrupted: COLLABORATION_STATUS_META.interrupted,
+  retrying: COLLABORATION_STATUS_META.retrying,
   waiting: { label: "等待依赖", variant: "secondary" },
-  queued: { label: "待执行", variant: "outline" },
+  queued: { label: "排队中", variant: "outline" },
   running: { label: "执行中", variant: "blue" },
   completed: { label: "已完成", variant: "green" },
   failed: { label: "执行失败", variant: "destructive" },
@@ -57,7 +63,20 @@ export const TASK_STATUS_META: Record<CollaborationTaskStatus, StatusMeta> = {
 };
 
 export function isCollaborationCancellable(status: CollaborationStatus): boolean {
-  return status === "planning" || status === "active" || status === "failed";
+  return status !== "completed" && status !== "cancelled";
+}
+
+export function withJobStatus(collaboration: Collaboration | null, jobs: ReplyJob[]): Collaboration | null {
+  if (!collaboration || !isCollaborationCancellable(collaboration.status)) return collaboration;
+  const job = jobs.find((item) => item.collaborationId === collaboration.id
+    && (item.status === "interrupted" || item.status === "retrying"));
+  const status = job?.status;
+  if (status !== "interrupted" && status !== "retrying") return collaboration;
+  return {
+    ...collaboration,
+    status,
+    tasks: collaboration.tasks.map((task) => task.id === job?.collaborationTaskId ? { ...task, status } : task),
+  };
 }
 
 export function isReworkTask(task: Pick<CollaborationTask, "taskKey">): boolean {
@@ -177,6 +196,8 @@ export function summarizeCollaboration(collaboration: Collaboration): Collaborat
   let running = 0;
   let queued = 0;
   let waiting = 0;
+  let interrupted = 0;
+  let retrying = 0;
   let failed = 0;
   let cancelled = 0;
   let hasReworkTask = false;
@@ -198,6 +219,12 @@ export function summarizeCollaboration(collaboration: Collaboration): Collaborat
         break;
       case "waiting":
         waiting += 1;
+        break;
+      case "interrupted":
+        interrupted += 1;
+        break;
+      case "retrying":
+        retrying += 1;
         break;
       case "failed":
         failed += 1;
@@ -223,6 +250,8 @@ export function summarizeCollaboration(collaboration: Collaboration): Collaborat
     running,
     queued,
     waiting,
+    interrupted,
+    retrying,
     failed,
     cancelled,
     doneCount,

@@ -9,6 +9,7 @@ use super::{
     parser::Reply,
     progress::emit_progress,
     queue::{running, stop_job_chain},
+    retry::{handle_execution_error, release_dependents},
 };
 use crate::{
     collaboration,
@@ -89,6 +90,7 @@ pub(super) fn save_reply(
             params![job.group_id, id, message_id, task],
         )?;
     }
+    release_dependents(tx, job.id)?;
     tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.id])?;
     Ok(evicted)
 }
@@ -135,69 +137,7 @@ pub(super) async fn handle_job(app: AppHandle, job: Arc<Job>) {
         })
         .await;
     };
-    if let Some(collaboration_id) = job.collaboration_id {
-        let result = execute(&app, &job).await.map_err(|error| error.to_string());
-        record_git_progress(app.clone(), job.clone()).await;
-        let encoded_terminal = if result.is_ok() {
-            encode_finished_snapshot(&app, job.id).await
-        } else {
-            None
-        };
-        let evicted = loop {
-            let saved = db.transaction(|tx| {
-                if !running(tx, job.id)? {
-                    return Ok(0usize);
-                }
-                let mut evicted = 0usize;
-                match &result {
-                    Ok(output) => {
-                        let ctx = collaboration::JobContext {
-                            job_id: job.id,
-                            group_id: &job.group_id,
-                            agent_id: &job.agent_id,
-                            agent: &job.agent,
-                            collaboration_id,
-                            collaboration_task_id: job.collaboration_task_id,
-                        };
-                        match collaboration::handle_output(
-                            tx,
-                            &ctx,
-                            output.text.clone(),
-                            output.model.as_deref(),
-                            encoded_terminal.as_ref(),
-                        )? {
-                            Ok(count) => evicted = count,
-                            Err(error) => stop_job_chain(tx, &job, &error)?,
-                        }
-                    }
-                    Err(error) => {
-                        stop_job_chain(tx, &job, error)?;
-                    }
-                }
-                Ok(evicted)
-            });
-            match saved {
-                Ok(evicted) => break evicted,
-                Err(error) => {
-                    eprintln!("保存协作执行结果失败：{error}");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
-        };
-        if evicted > 0 {
-            db.reclaim_space();
-        }
-        let _ = app.emit("workspace-changed", ());
-        return;
-    }
-
-    let result = execute(&app, &job)
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|output| {
-            Reply::parse(output.text, &job.agent_id, &job.members)
-                .map(|reply| (reply, output.model))
-        });
+    let result = execute(&app, &job).await;
     record_git_progress(app.clone(), job.clone()).await;
     let encoded_terminal = if result.is_ok() {
         encode_finished_snapshot(&app, job.id).await
@@ -209,20 +149,40 @@ pub(super) async fn handle_job(app: AppHandle, job: Arc<Job>) {
             if !running(tx, job.id)? {
                 return Ok(0usize);
             }
-            let evicted = match &result {
-                Ok((reply, model)) => save_reply(
-                    reply,
-                    tx,
-                    &job,
-                    model.as_deref(),
-                    encoded_terminal.as_ref(),
-                )?,
+            let output = match &result {
+                Ok(output) => output,
                 Err(error) => {
-                    stop_job_chain(tx, &job, error)?;
-                    0
+                    handle_execution_error(tx, &job, error.as_ref())?;
+                    return Ok(0);
                 }
             };
-            Ok(evicted)
+            let saved = if let Some(collaboration_id) = job.collaboration_id {
+                let ctx = collaboration::JobContext {
+                    job_id: job.id,
+                    group_id: &job.group_id,
+                    agent_id: &job.agent_id,
+                    agent: &job.agent,
+                    collaboration_id,
+                    collaboration_task_id: job.collaboration_task_id,
+                };
+                collaboration::handle_output(
+                    tx, &ctx, output.text.clone(), output.model.as_deref(), encoded_terminal.as_ref(),
+                )?
+            } else {
+                match Reply::parse(output.text.clone(), &job.agent_id, &job.members) {
+                    Ok(reply) => return save_reply(
+                        &reply, tx, &job, output.model.as_deref(), encoded_terminal.as_ref(),
+                    ),
+                    Err(error) => Err(error),
+                }
+            };
+            match saved {
+                Ok(count) => Ok(count),
+                Err(error) => {
+                    stop_job_chain(tx, &job, &error)?;
+                    Ok(0)
+                }
+            }
         });
         match saved {
             Ok(evicted) => break evicted,

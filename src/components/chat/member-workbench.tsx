@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DialogClose, DialogFooter } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
-import { cliName, type CliId } from "@/lib/cli";
+import { useCliTools, type CliId } from "@/lib/cli";
 import { usePendingAction } from "./dialogs";
 
 interface WorkbenchSettings {
@@ -16,6 +16,7 @@ interface WorkbenchSettings {
 
 export function MemberWorkbench({ memberId, cli, onSaved }: { memberId: string; cli: CliId; onSaved: () => void }) {
   const editorId = useId();
+  const tool = useCliTools().find((entry) => entry.command === cli);
   const [settings, setSettings] = useState<WorkbenchSettings | null>(null);
   const [config, setConfig] = useState("");
   const [error, setError] = useState("");
@@ -42,14 +43,14 @@ export function MemberWorkbench({ memberId, cli, onSaved }: { memberId: string; 
   return (
     <form className="grid min-w-0 gap-4" onSubmit={(event) => { event.preventDefault(); if (settings) void run(save); }}>
       <div className="flex flex-wrap items-center justify-between gap-3 text-body-sm">
-        <strong className="font-medium">{cliName(cli)}</strong>
+        <strong className="font-medium">{tool?.name ?? cli}</strong>
         <Button type="button" variant="outline" size="sm" onClick={() => {
           void invoke("open_member_skills", { memberId, cli }).catch((cause) => setError(String(cause)));
         }}><FolderOpen aria-hidden="true" />打开 Skill 目录</Button>
       </div>
       {settings ? <>
         <Field>
-          <FieldLabel htmlFor={editorId}>MCP 配置（{cli === "codex" ? "TOML" : "JSON"}）</FieldLabel>
+          <FieldLabel htmlFor={editorId}>MCP 配置{tool && `（${tool.mcpFormat}）`}</FieldLabel>
           <Textarea id={editorId} className="min-h-40 px-3 py-2 font-mono text-body-sm leading-relaxed" spellCheck={false} autoCapitalize="off"
             value={config} onChange={(event) => { setConfig(event.target.value); setError(""); }} />
         </Field>

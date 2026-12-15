@@ -18,10 +18,14 @@ function makeJob(id: number, status: ReplyJob["status"]): ReplyJob {
 test("groupJobStatus prioritizes running/queued over failed and returns null when idle", () => {
   assert.equal(groupJobStatus([]), null);
   assert.equal(groupJobStatus([makeJob(1, "failed")]), "failed");
-  assert.equal(groupJobStatus([makeJob(1, "queued")]), "running");
+  assert.equal(groupJobStatus([makeJob(1, "queued")]), "queued");
   assert.equal(groupJobStatus([makeJob(1, "running")]), "running");
   assert.equal(groupJobStatus([makeJob(1, "failed"), makeJob(2, "running")]), "running");
-  assert.equal(groupJobStatus([makeJob(1, "failed"), makeJob(2, "queued")]), "running");
+  assert.equal(groupJobStatus([makeJob(1, "failed"), makeJob(2, "queued")]), "queued");
+  assert.equal(groupJobStatus([makeJob(1, "queued"), makeJob(2, "running")]), "running");
+  assert.equal(groupJobStatus([makeJob(1, "waiting")]), "waiting");
+  assert.equal(groupJobStatus([makeJob(1, "interrupted"), makeJob(2, "waiting")]), "interrupted");
+  assert.equal(groupJobStatus([makeJob(1, "retrying"), makeJob(2, "waiting")]), "retrying");
 });
 
 test("fileRefRanges extracts project file references and ignores hashtags, versions, and URLs", () => {

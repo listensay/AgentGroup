@@ -303,7 +303,7 @@ pub(crate) fn fail_job(
 
 pub(crate) fn mark_task_running(tx: &Transaction<'_>, task_id: i64) -> DbResult<()> {
     tx.execute(
-        "UPDATE collaboration_tasks SET status='running', error=NULL WHERE id=?",
+        "UPDATE collaboration_tasks SET status='running', attempt=attempt+1, error=NULL WHERE id=? AND status='queued'",
         [task_id],
     )?;
     Ok(())

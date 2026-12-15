@@ -3,7 +3,7 @@ use rusqlite::{Transaction, params};
 use super::{DbResult, mentions::rewrite_draft_mentions};
 use crate::{collaboration, replies, roles, terminal_storage};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     if version > CURRENT_SCHEMA_VERSION {
@@ -131,7 +131,110 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
              PRAGMA user_version = 10;",
         )?;
     }
+    if version > 0 && version < 11 {
+        tx.execute_batch(
+            "UPDATE group_naming_jobs SET status='queued',error=NULL
+             WHERE status='failed' AND error='群组命名超时' AND EXISTS (
+                 SELECT 1 FROM chat_groups g WHERE g.id=group_naming_jobs.group_id
+                 AND g.name=group_naming_jobs.requirement AND g.topic=group_naming_jobs.requirement
+             );
+             PRAGMA user_version = 11;",
+        )?;
+    }
+    if version > 0 && version < 12 {
+        if !has_column(tx, "chat_groups", "worktree_path")? {
+            tx.execute_batch("ALTER TABLE chat_groups ADD COLUMN worktree_path TEXT;")?;
+        }
+        if !has_column(tx, "chat_groups", "worktree_branch")? {
+            tx.execute_batch("ALTER TABLE chat_groups ADD COLUMN worktree_branch TEXT;")?;
+        }
+        if !has_column(tx, "chat_groups", "worktree_managed")? {
+            tx.execute_batch(
+                "ALTER TABLE chat_groups ADD COLUMN worktree_managed INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !has_column(tx, "reply_jobs", "access_mode")? {
+            tx.execute_batch(
+                "ALTER TABLE reply_jobs ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'write'
+                 CHECK (access_mode IN ('read_only', 'write'));",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS group_context_summaries (
+                 group_id TEXT PRIMARY KEY NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+                 summary TEXT NOT NULL DEFAULT '',
+                 covered_until_rowid INTEGER NOT NULL DEFAULT 0,
+                 covered_message_count INTEGER NOT NULL DEFAULT 0,
+                 last_attempted_rowid INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'queued', 'running', 'failed')),
+                 error TEXT,
+                 updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+             );
+             CREATE TABLE IF NOT EXISTS group_cli_sessions (
+                 group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+                 agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 cli TEXT NOT NULL CHECK (length(trim(cli)) > 0),
+                 session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0),
+                 working_dir TEXT NOT NULL CHECK (length(trim(working_dir)) > 0),
+                 updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+                 PRIMARY KEY (group_id, agent_id, cli)
+             );
+             CREATE INDEX IF NOT EXISTS group_cli_sessions_in_group ON group_cli_sessions(group_id);
+             PRAGMA user_version = 12;",
+        )?;
+    }
+    if version > 0 && version < 13 {
+        if !has_column(tx, "reply_jobs", "session_dir")? {
+            tx.execute_batch("ALTER TABLE reply_jobs ADD COLUMN session_dir TEXT;")?;
+        }
+        if !has_column(tx, "reply_jobs", "session_message_id")? {
+            tx.execute_batch("ALTER TABLE reply_jobs ADD COLUMN session_message_id TEXT;")?;
+        }
+        tx.execute_batch(
+            "UPDATE reply_jobs AS job
+             SET session_dir=project.path, session_message_id=coalesce(message.reply_to,message.id)
+             FROM chat_groups AS grp JOIN projects AS project ON project.id=grp.project_id
+             JOIN messages AS message ON message.group_id=grp.id
+             WHERE job.session_id IS NOT NULL AND job.group_id=grp.id AND job.message_id=message.id;
+             PRAGMA user_version = 13;",
+        )?;
+    }
+    if version > 0 && version < 14 {
+        // Keep the agents table and its foreign keys intact while removing the old CLI whitelist.
+        tx.execute_batch(
+            "ALTER TABLE agents ADD COLUMN next_cli TEXT NOT NULL DEFAULT 'codex' CHECK (length(trim(next_cli)) > 0);
+             UPDATE agents SET next_cli=cli;
+             ALTER TABLE agents DROP COLUMN cli;
+             ALTER TABLE agents RENAME COLUMN next_cli TO cli;",
+        )?;
+        if !has_column(tx, "reply_jobs", "retry_count")? {
+            tx.execute_batch("ALTER TABLE reply_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !has_column(tx, "reply_jobs", "retry_at")? {
+            tx.execute_batch("ALTER TABLE reply_jobs ADD COLUMN retry_at INTEGER;")?;
+        }
+        if !has_column(tx, "reply_jobs", "pause_reason")? {
+            tx.execute_batch(
+                "ALTER TABLE reply_jobs ADD COLUMN pause_reason TEXT
+                 CHECK (pause_reason IN ('interrupted','blocked'));",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS jobs_retry_due ON reply_jobs(retry_at) WHERE retry_at IS NOT NULL;
+             UPDATE collaboration_tasks SET attempt=attempt-1 WHERE status='queued' AND attempt>0;
+             UPDATE reply_jobs SET pause_reason='blocked'
+             WHERE status='failed' AND error='前序任务执行失败，后续任务已停止';
+             UPDATE reply_jobs SET pause_reason='interrupted'
+             WHERE status='failed' AND error IN ('上次执行已中断','执行已中断');
+             PRAGMA user_version = 14;",
+        )?;
+    }
     Ok(())
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> DbResult<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)");
+    Ok(tx.query_row(&sql, [column], |row| row.get(0))?)
 }
 
 fn rename_default_roles(tx: &Transaction<'_>) -> DbResult<()> {
@@ -167,10 +270,12 @@ fn rename_default_roles(tx: &Transaction<'_>) -> DbResult<()> {
 
 pub(super) fn recover_interrupted_jobs(tx: &Transaction<'_>) -> DbResult<()> {
     tx.execute(
-        "UPDATE reply_jobs SET status='failed', error='上次执行已中断' WHERE status='running'",
+        "UPDATE reply_jobs SET status='failed', pause_reason='interrupted', retry_at=NULL,
+         error='上次执行已中断' WHERE status='running'",
         [],
     )?;
     replies::stop_blocked_jobs(tx)?;
+    replies::stop_orphaned_dependents(tx)?;
     collaboration::recover_interrupted(tx)?;
     Ok(())
 }

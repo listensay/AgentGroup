@@ -6,10 +6,10 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  CirclePause,
   Clock,
   Crosshair,
   Plus,
-  RotateCcw,
   SkipForward,
   Square,
   X,
@@ -31,6 +31,8 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  canRetryJob,
+  type RunJobAction,
   type AgentCatalog,
   type AgentId,
   type Collaboration,
@@ -53,12 +55,14 @@ import {
   resolveTaskLocateTarget,
   selectActiveCollaboration,
   summarizeCollaboration,
+  withJobStatus,
   type LocateTarget,
 } from "@/lib/collaboration";
 import { cn } from "@/lib/utils";
 import { usePendingAction } from "./dialogs";
 import { GitChangesPanel } from "./git-changes-panel";
 import { MemberIdentity } from "./identity";
+import { JobControls, JobStatus } from "./job-controls";
 
 interface DetailsProps {
   group: Group;
@@ -71,7 +75,7 @@ interface DetailsProps {
   onAddMembers: (trigger: HTMLButtonElement) => void;
   onLocate: (target: LocateTarget) => void;
   onCancelCollaboration: (id: number) => Promise<boolean>;
-  onRetryJob: (id: number) => Promise<boolean>;
+  onRetryJob: RunJobAction;
 }
 
 function TaskStatusIcon({ status }: { status: CollaborationTaskStatus }) {
@@ -86,6 +90,9 @@ function TaskStatusIcon({ status }: { status: CollaborationTaskStatus }) {
       return <SkipForward className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />;
     case "cancelled":
       return <Ban className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />;
+    case "interrupted":
+      return <CirclePause className="size-3.5 shrink-0" aria-hidden="true" />;
+    case "retrying":
     case "waiting":
     case "queued":
       return <Clock className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />;
@@ -108,6 +115,8 @@ function taskCardTone(status: CollaborationTaskStatus): string {
       return "border-destructive/60 bg-destructive/5";
     case "completed":
       return "border-border bg-card";
+    case "interrupted":
+    case "retrying":
     case "queued":
       return "border-border bg-secondary/50";
     case "waiting":
@@ -124,7 +133,9 @@ function progressBarColor(status: Collaboration["status"]): string {
     case "failed":
       return "bg-destructive";
     case "cancelled":
+    case "interrupted":
       return "bg-muted-foreground/60";
+    case "retrying":
     case "planning":
     case "active":
       return "bg-primary";
@@ -150,15 +161,14 @@ function TaskCard({
   taskJob?: ReplyJob;
   locateTarget: LocateTarget | null;
   onLocate: (target: LocateTarget) => void;
-  onRetryJob: (id: number) => Promise<boolean>;
+  onRetryJob: RunJobAction;
 }) {
-  const { busy, run } = usePendingAction();
   const statusMeta = TASK_STATUS_META[task.status];
   const ownerName = (task.agentId ? agents[task.agentId]?.name : undefined) ?? task.agentName;
   const rework = isReworkTask(task);
   const activeError = task.status === "failed" ? (task.error || task.lastError) : null;
-  const previousError = task.status !== "failed" && task.lastError ? task.lastError : null;
-  const canRetry = taskJob?.status === "failed" && taskJob.error !== "前序任务执行失败，后续任务已停止";
+  const paused = task.status === "interrupted" || task.status === "retrying";
+  const previousError = !paused && task.status !== "failed" ? task.lastError : null;
   const CardContent = locateTarget ? "button" : "div";
 
   const content = (
@@ -197,7 +207,7 @@ function TaskCard({
           )}
         >
           <TaskStatusIcon status={task.status} />
-          {statusMeta.label}
+          {taskJob ? <JobStatus job={taskJob} /> : statusMeta.label}
         </span>
       </span>
 
@@ -242,6 +252,11 @@ function TaskCard({
         </span>
       )}
 
+      {paused && taskJob?.error && (
+        <span className="mt-1.5 block text-[12px] leading-5 text-muted-foreground wrap-anywhere">
+          {taskJob.error}
+        </span>
+      )}
       {previousError && (
         <span className="mt-1.5 text-[12px] leading-5 text-muted-foreground line-clamp-2 wrap-anywhere">
           上次失败：{previousError}
@@ -256,18 +271,10 @@ function TaskCard({
       className={cn("rounded-cards border", taskCardTone(task.status))}
     >
       {content}
-      {canRetry && taskJob && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="mb-3 ml-3 h-7 gap-1 px-2 text-[14px]"
-          disabled={busy}
-          onClick={() => void run(() => onRetryJob(taskJob.id))}
-        >
-          <RotateCcw className="size-3.5" aria-hidden="true" />
-          重试
-        </Button>
+      {taskJob && canRetryJob(taskJob) && (
+        <div className="flex flex-wrap items-center gap-1 px-3 pb-3">
+          <JobControls job={taskJob} onAction={onRetryJob} />
+        </div>
       )}
     </article>
   );
@@ -291,7 +298,6 @@ export function GroupDetails({
   const [selectedCollaborationId, setSelectedCollaborationId] = useState<number | null>(null);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const { busy: cancelling, run: runCancel } = usePendingAction();
-  const { busy: retryingPlanning, run: runRetryPlanning } = usePendingAction();
 
   useEffect(() => {
     setSelectedCollaborationId(null);
@@ -303,8 +309,8 @@ export function GroupDetails({
     [collaborations],
   );
   const activeCollaboration = useMemo(
-    () => selectActiveCollaboration(collaborations, selectedCollaborationId),
-    [collaborations, selectedCollaborationId],
+    () => withJobStatus(selectActiveCollaboration(collaborations, selectedCollaborationId), group.jobs),
+    [collaborations, selectedCollaborationId, group.jobs],
   );
 
   const cancellable = activeCollaboration ? isCollaborationCancellable(activeCollaboration.status) : false;
@@ -443,9 +449,7 @@ export function GroupDetails({
                     <span className="text-[14px] font-medium leading-5 text-foreground tabular-nums">
                       {summary.total > 0
                         ? `已完成 ${summary.doneCount}/${summary.total}`
-                        : activeCollaboration.status === "planning"
-                          ? "规划任务中"
-                          : COLLABORATION_STATUS_META[activeCollaboration.status].label}
+                        : planningJob ? <JobStatus job={planningJob} /> : COLLABORATION_STATUS_META[activeCollaboration.status].label}
                     </span>
                     <div className="-my-1 -mr-1 flex shrink-0 items-center gap-1">
                       {collaborationLocateTarget && (
@@ -521,18 +525,10 @@ export function GroupDetails({
                     </p>
                   )}
 
-                  {planningJob?.status === "failed" && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="mt-3 h-8 gap-1.5 px-2.5 text-[14px]"
-                      disabled={retryingPlanning}
-                      onClick={() => void runRetryPlanning(() => onRetryJob(planningJob.id))}
-                    >
-                      <RotateCcw className="size-3.5" aria-hidden="true" />
-                      重试
-                    </Button>
+                  {planningJob && canRetryJob(planningJob) && (
+                    <div className="mt-3 flex flex-wrap items-center gap-1">
+                      <JobControls job={planningJob} onAction={onRetryJob} />
+                    </div>
                   )}
                 </div>
 
@@ -546,8 +542,9 @@ export function GroupDetails({
                         <Spinner className="size-4 text-mention" aria-label="规划中" />
                       )}
                     </div>
-                    {planningJob?.status === "failed" && planningJob.error && (
-                      <p role="alert" className="mt-2 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere text-destructive">
+                    {planningJob && canRetryJob(planningJob) && planningJob.error && (
+                      <p role={planningJob.status === "failed" ? "alert" : "status"}
+                        className={cn("mt-2 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere", planningJob.status === "failed" ? "text-destructive" : "text-muted-foreground")}>
                         {planningJob.error}
                       </p>
                     )}

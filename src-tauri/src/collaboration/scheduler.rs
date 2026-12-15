@@ -67,7 +67,7 @@ pub(crate) fn schedule_next_task(
         };
 
         tx.execute(
-            "UPDATE collaboration_tasks SET status='queued', attempt=attempt+1, error=NULL WHERE id=?",
+            "UPDATE collaboration_tasks SET status='queued', error=NULL WHERE id=?",
             [task.id],
         )?;
         tx.execute(

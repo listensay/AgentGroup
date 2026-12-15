@@ -71,7 +71,9 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<NamingJob>> {
 
 fn prompt(job: &NamingJob) -> String {
     let role = roles::role("assistant").expect("the group assistant is a built-in role");
-    let completion = if job.agent.cli == "agy" {
+    let completion = if crate::cli::adapter(&job.agent.cli)
+        .is_ok_and(|adapter| adapter.output == crate::cli::Output::HookWhenIdle)
+    {
         "仅调用 agentgroup_reply.finish_reply，以 text 提交名称并使用 success；无法生成时使用 failed。不得调用其他工具。"
     } else {
         "不得调用工具。"
@@ -227,6 +229,42 @@ mod tests {
             finish(tx, &job, &Ok("首页文案优化".to_owned()))?;
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn upgrade_retries_only_unchanged_timed_out_names_once() {
+        let (directory, database) = workspace();
+        database.transaction(|tx| {
+            tx.execute_batch(
+                "UPDATE group_naming_jobs SET status='failed',error='群组命名超时';
+                 INSERT INTO chat_groups(id,project_id,name,topic) VALUES
+                     ('manual','project','手动命名','原需求'),
+                     ('other','project','其他需求','其他需求');
+                 INSERT INTO group_naming_jobs(group_id,requirement,status,error) VALUES
+                     ('manual','原需求','failed','群组命名超时'),
+                     ('other','其他需求','failed','CLI 不可用');
+                 PRAGMA user_version=10;",
+            )?;
+            Ok(())
+        }).unwrap();
+        drop(database);
+
+        let database = Database::open(directory.path()).unwrap();
+        database.transaction(|tx| {
+            let queued = tx.query_row(
+                "SELECT count(*) FROM group_naming_jobs WHERE status='queued' AND error IS NULL",
+                [], |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(queued, 1);
+            let job = claim(tx)?.unwrap();
+            assert_eq!(job.group_id, "group");
+            finish(tx, &job, &Err("群组命名超时".to_owned()))?;
+            Ok(())
+        }).unwrap();
+        drop(database);
+
+        let database = Database::open(directory.path()).unwrap();
+        assert!(database.transaction(claim).unwrap().is_none());
     }
 
     #[test]

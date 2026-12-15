@@ -4,12 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::{Transaction, params};
+use rusqlite::Transaction;
 use tauri::{AppHandle, Manager};
 use tokio::{sync::watch, task::Id};
 
 use super::{
-    Job,
+    Job, retry,
     prompt::{
         StandardPromptInput, append_collaboration_prompt, append_standard_prompt,
         build_base_prompt, load_members_and_targets, load_quote_and_attachments,
@@ -38,33 +38,25 @@ impl ReplyQueue {
 
 pub(super) fn stop_job_chain(tx: &Transaction<'_>, job: &Job, error: &str) -> DbResult<()> {
     tx.execute(
-        "UPDATE reply_jobs SET status='failed',error=? WHERE id=?",
-        (error, job.id),
+        "UPDATE reply_jobs SET status='failed',error=?,pause_reason=?,retry_at=NULL WHERE id=?",
+        (error, (crate::cli::Failure::classify(error) == crate::cli::Failure::Interrupted).then_some("interrupted"), job.id),
     )?;
     if let Some(collaboration_id) = job.collaboration_id {
         collaboration::fail_job(tx, collaboration_id, job.collaboration_task_id, error)?;
     }
-    tx.execute(
-        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
-         WHERE status='queued' AND id<>? AND EXISTS (
-             SELECT 1 FROM messages m
-             WHERE m.id=reply_jobs.message_id AND coalesce(m.reply_to,m.id)=?
-         )",
-        params![job.id, job.request_id],
-    )?;
-    Ok(())
+    retry::block_dependents(tx, job.id)
 }
 
 pub(crate) fn stop_blocked_jobs(tx: &Transaction<'_>) -> DbResult<()> {
     tx.execute(
-        "UPDATE reply_jobs SET status='failed',error='前序任务执行失败，后续任务已停止'
+        "UPDATE reply_jobs SET status='failed',pause_reason='blocked',retry_at=NULL,error='前序任务执行失败，后续任务已停止'
          WHERE status='queued' AND EXISTS (
              SELECT 1 FROM reply_jobs failed
              JOIN messages failed_message ON failed_message.id=failed.message_id
              JOIN messages failed_request ON failed_request.id=coalesce(failed_message.reply_to,failed_message.id)
              JOIN messages queued_message ON queued_message.id=reply_jobs.message_id
              WHERE failed.status='failed'
-               AND failed.error<>'前序任务执行失败，后续任务已停止'
+               AND failed.pause_reason IS NOT 'blocked'
                AND failed_request.id=coalesce(queued_message.reply_to,queued_message.id)
          )",
         [],
@@ -117,7 +109,8 @@ pub(super) fn claim_with_data_dir(
         "SELECT j.id, j.group_id, p.path FROM reply_jobs j
          JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
          JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
-         WHERE j.status='queued' ORDER BY request.rowid,j.id",
+         WHERE j.status='queued' AND (j.retry_at IS NULL OR j.retry_at<=CAST(unixepoch('subsec')*1000 AS INTEGER))
+         ORDER BY request.rowid,j.id",
     )?;
     let mut rows = candidates.query([])?;
     while let Some(row) = rows.next()? {
@@ -134,10 +127,12 @@ pub(super) fn claim_with_data_dir(
             continue;
         }
 
-        let (mut job, turn, request, request_quote_id, task, source_message_id, dispatcher_name) = tx.query_row(
+        let (mut job, turn, request, request_quote_id, task, source_message_id, dispatcher_name, new_input) = tx.query_row(
             "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
                     request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
-                    j.collaboration_id, j.collaboration_task_id, request.quote_id, m.author_id
+                    j.collaboration_id, j.collaboration_task_id, request.quote_id, m.author_id,
+                    j.session_dir, j.session_message_id IS NOT NULL AND j.session_message_id<>request.id,
+                    j.session_id IS NOT NULL OR j.retry_count>0
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
@@ -153,10 +148,10 @@ pub(super) fn claim_with_data_dir(
                 let group_name: String = row.get(6)?;
                 let topic: String = row.get(7)?;
                 let agent_id: String = row.get(0)?;
+                let session_dir = row.get::<_, Option<String>>(19)?;
                 let session_id = row
                     .get::<_, Option<String>>(11)?
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty());
+                    .filter(|id| retry::session_matches(&agent.cli, Some(id), session_dir.as_deref(), &path));
                 let prompt = build_base_prompt(&agent_id, &agent, &group_name, &topic);
                 let job = Job {
                     id,
@@ -169,6 +164,8 @@ pub(super) fn claim_with_data_dir(
                     prompt,
                     attachments: Vec::new(),
                     session_id,
+                    resume_input: None,
+                    resume_required: row.get(21)?,
                     dispatcher_id: row.get(18)?,
                     collaboration_id: row.get(15)?,
                     collaboration_task_id: row.get(16)?,
@@ -181,6 +178,7 @@ pub(super) fn claim_with_data_dir(
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, String>(12)?,
                     row.get::<_, String>(13)?,
+                    row.get::<_, bool>(20)?,
                 ))
             },
         )?;
@@ -196,15 +194,18 @@ pub(super) fn claim_with_data_dir(
         let (members, targets) = load_members_and_targets(tx, &job.group_id, &job.agent_id)?;
         job.members = members;
 
+        tx.execute("UPDATE reply_jobs SET status='running',retry_at=NULL,error=NULL,pause_reason=NULL WHERE id=?", [id])?;
         if let Some(collaboration_id) = job.collaboration_id {
             append_collaboration_prompt(tx, &mut job, collaboration_id, turn)?;
+            if new_input && job.session_id.is_some() {
+                job.resume_input = Some(format!("{request}{extra_context}"));
+            }
             if !extra_context.is_empty() {
                 job.prompt.push_str(&extra_context);
             }
             if let Some(task_id) = job.collaboration_task_id {
                 collaboration::mark_task_running(tx, task_id)?;
             }
-            tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
             return Ok(Some(job));
         }
 
@@ -221,7 +222,6 @@ pub(super) fn claim_with_data_dir(
                 targets,
             },
         )?;
-        tx.execute("UPDATE reply_jobs SET status='running' WHERE id=?", [id])?;
         return Ok(Some(job));
     }
     Ok(None)

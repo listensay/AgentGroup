@@ -37,13 +37,19 @@ export interface ReplyJob {
   id: number;
   agentId: string;
   messageId: string;
-  status: "queued" | "running" | "failed";
+  status: "queued" | "running" | "failed" | "interrupted" | "retrying" | "waiting";
+  retryCount?: number;
+  retryAt?: number | null;
+  hasSession?: boolean;
+  canResume?: boolean;
   error: string | null;
   collaborationId?: number | null;
   collaborationTaskId?: number | null;
 }
 
 export type CollaborationStatus =
+  | "interrupted"
+  | "retrying"
   | "planning"
   | "active"
   | "completed"
@@ -51,6 +57,8 @@ export type CollaborationStatus =
   | "cancelled";
 
 export type CollaborationTaskStatus =
+  | "interrupted"
+  | "retrying"
   | "waiting"
   | "queued"
   | "running"
@@ -146,11 +154,31 @@ export interface MessageSearchHit {
   at: number;
 }
 
-export type GroupJobStatus = "running" | "failed" | null;
+export const JOB_STATUS_LABEL = {
+  queued: "排队中",
+  running: "执行中",
+  failed: "执行失败",
+  interrupted: "已中断",
+  retrying: "等待重试",
+  waiting: "等待依赖",
+} satisfies Record<ReplyJob["status"], string>;
+
+export type JobAction = "retryJob" | "restartJob" | "cancelRetry";
+export type RunJobAction = (id: number, type?: JobAction) => Promise<boolean>;
+
+export function canRetryJob(job: ReplyJob) {
+  return job.status === "failed" || job.status === "interrupted" || job.status === "retrying";
+}
+
+export type GroupJobStatus = ReplyJob["status"] | null;
 
 export function groupJobStatus(jobs: ReplyJob[]): GroupJobStatus {
-  if (jobs.some((job) => job.status === "running" || job.status === "queued")) return "running";
+  if (jobs.some((job) => job.status === "running")) return "running";
+  if (jobs.some((job) => job.status === "queued")) return "queued";
+  if (jobs.some((job) => job.status === "retrying")) return "retrying";
+  if (jobs.some((job) => job.status === "interrupted")) return "interrupted";
   if (jobs.some((job) => job.status === "failed")) return "failed";
+  if (jobs.some((job) => job.status === "waiting")) return "waiting";
   return null;
 }
 

@@ -1,4 +1,5 @@
 mod attachments;
+mod cli;
 mod codex_rollout;
 mod collaboration;
 mod database;

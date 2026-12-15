@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cliTools, type CliId } from "@/lib/cli";
+import { useCliTools, type CliId } from "@/lib/cli";
 import { ReleaseHistory, UpdateSettings } from "@/components/update-settings";
 import type { UpdatesStore } from "@/lib/updates";
 
@@ -29,6 +29,7 @@ interface SettingsProps {
 }
 
 export function SettingsPage({ navigation, updates }: SettingsProps) {
+  const cliTools = useCliTools();
   const [tab, setTab] = useState(updates.report?.available ? "updates" : "environment");
   const [detection, setDetection] = useState<CliReport | "checking" | "failed">("checking");
   const [retry, setRetry] = useState(0);

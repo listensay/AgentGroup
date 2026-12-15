@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     database::DbResult,
-    reply_control::{Completion, record_failure},
+    reply_control::{Completion, mark_input_received, record_failure},
 };
 
 pub(crate) struct Rollout {
@@ -42,13 +42,15 @@ fn files(directory: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-fn task_error(value: &Value) -> Option<String> {
+fn task_error(value: &Value, last_error: Option<&str>) -> Option<String> {
     match value["type"].as_str()? {
         "turn_aborted" => Some("执行已中断".into()),
         "task_complete" | "turn_complete" => {
-            if value["error"].is_null() {
-                matches!(value["status"].as_str(), Some("failed" | "incomplete" | "cancelled"))
-                    .then(|| "Codex 任务未完成".into())
+            if matches!(value["status"].as_str(), Some("cancelled" | "canceled")) {
+                Some("执行已中断".into())
+            } else if value["error"].is_null() {
+                matches!(value["status"].as_str(), Some("failed" | "incomplete"))
+                    .then(|| last_error.unwrap_or("Codex 任务未完成").to_owned())
             } else {
                 Some(
                     value["error"]["message"]
@@ -173,9 +175,8 @@ impl Rollout {
                 if session_meta_id(&value) == Some(target.as_str()) {
                     self.files.push(file);
                 }
-            } else if value["payload"]["cwd"]
-                .as_str()
-                .is_some_and(|cwd| Path::new(cwd) == self.cwd)
+            } else if let Some(cwd) = value["payload"]["cwd"].as_str().map(Path::new)
+                && (cwd == self.cwd || same_directory(cwd, &self.cwd))
             {
                 self.session_id = session_meta_id(&value).map(str::to_owned);
                 self.files.push(file);
@@ -233,6 +234,14 @@ impl Rollout {
                     continue;
                 }
                 let event = &value["payload"];
+                if self.target_session_id.is_some()
+                    && matches!(
+                        event["type"].as_str(),
+                        Some("task_started" | "turn_started" | "user_message")
+                    )
+                {
+                    mark_input_received(control)?;
+                }
                 if matches!(
                     event["type"].as_str(),
                     Some("task_started" | "turn_started")
@@ -251,17 +260,18 @@ impl Rollout {
                 if event["type"] == "error" {
                     self.error = event["message"].as_str().map(str::to_owned);
                 }
-                if let Some(error) = task_error(event) {
-                    record_failure(control, &error)?;
+                let failure = task_error(event, self.error.as_deref());
+                if let Some(error) = &failure {
+                    record_failure(control, error)?;
                 }
                 if matches!(
                     event["type"].as_str(),
                     Some("task_complete" | "turn_complete")
                 ) {
                     let text = event["last_agent_message"].as_str().unwrap_or(&self.text).to_owned();
-                    let error = task_error(event)
+                    let error = failure
                         .or_else(|| text.trim().is_empty().then(|| self.error.clone()).flatten());
-                    return Ok(Some(Completion { text, error }));
+                    return Ok(Some(Completion::native(text, error)));
                 }
             }
         }
@@ -269,10 +279,31 @@ impl Rollout {
     }
 }
 
+fn same_directory(first: &Path, second: &Path) -> bool {
+    matches!((first.canonicalize(), second.canonicalize()), (Ok(left), Ok(right)) if left == right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_naming_rollout_when_the_temp_directory_is_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = crate::workbench::session_directory().unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+        let mut rollout = Rollout::new(root.path(), &alias).unwrap();
+        let sessions = root.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let metadata = json!({"type":"session_meta","payload":{"cwd":directory.path().canonicalize().unwrap(),"source":"cli"}});
+        let completion = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"首页文案优化"}});
+        fs::write(sessions.join("naming.jsonl"), format!("{metadata}\n{completion}\n")).unwrap();
+        let result = rollout.poll(root.path()).unwrap().unwrap();
+        assert_eq!(result.text, "首页文案优化");
+    }
 
     #[test]
     fn follows_only_the_tasks_rollout_and_waits_for_complete_records() {

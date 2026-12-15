@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { preview } from "vite";
 
-function mockDesktop({ status = "running", extraTasks = false } = {}) {
+function mockDesktop({ status = "running", extraTasks = false, canResume = false, otherGroup = false } = {}) {
   const agents = {
     git: { name: "Git助手", role: "版本管理", cli: "codex" },
     build: { name: "构建与发布（DevOps）", role: "发布", cli: "codex" },
@@ -20,8 +20,18 @@ function mockDesktop({ status = "running", extraTasks = false } = {}) {
       { id: 4, taskKey: "T4", title: "更新版本发布说明，补充升级步骤和兼容性信息", agentId: "docs", dependsOn: ["T2"], status: "waiting" },
     );
   }
-  const jobs = [{ id: 3, agentId: "build", messageId: "request", status, collaborationId: 1, collaborationTaskId: 2 }];
+  const jobs = [{ id: 3, agentId: "build", messageId: "request", status, collaborationId: 1, collaborationTaskId: 2, canResume }];
+  if (status === "interrupted") {
+    jobs[0].error = "上次执行已中断";
+    tasks[1].status = "failed";
+    tasks[1].error = jobs[0].error;
+  }
+  if (status === "retrying") {
+    Object.assign(jobs[0], { error: "HTTP 502 Bad Gateway", retryAt: Date.now() + 45000, retryCount: 2 });
+    tasks[1].status = "queued";
+  }
   const workspace = {
+    cliTools: [{ command: "codex", name: "Codex CLI", mcpFormat: "TOML" }],
     projects: [{ id: "project", name: "AgentGroup", path: "/repo", collapsed: false }],
     groups: [{ id: "group", projectId: "project", name: "版本发布", topic: "", draft: "", members: Object.keys(agents), jobs }],
     selected: "group", agents, roles: [], imported: true,
@@ -29,8 +39,12 @@ function mockDesktop({ status = "running", extraTasks = false } = {}) {
       { id: "request", authorName: null, text: "发布版本", at: 1 },
       { id: "result", replyTo: "request", authorName: "Git助手", authorId: "git", text: "已推送", at: 2 },
     ],
-    collaborations: [{ id: 1, status: status === "failed" ? "failed" : "active", anchorMessageId: "request", tasks }],
+    collaborations: [{ id: 1, status: tasks[1].status === "failed" ? "failed" : "active", anchorMessageId: "request", tasks }],
   };
+  if (otherGroup) {
+    workspace.groups.push({ ...workspace.groups[0], id: "other", name: "日常讨论", jobs: [] });
+    workspace.selected = "other";
+  }
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
     transformCallback: () => 1,
@@ -38,6 +52,7 @@ function mockDesktop({ status = "running", extraTasks = false } = {}) {
       if (command === "get_workspace") return workspace;
       if (command === "change_workspace") {
         window.lastAction = args.change;
+        if (args.change.type === "selectGroup") workspace.selected = args.change.id;
         return workspace;
       }
       if (command === "check_app_update") return { available: false };
@@ -45,6 +60,67 @@ function mockDesktop({ status = "running", extraTasks = false } = {}) {
     },
   };
 }
+
+test("中断任务支持定位、继续和确认重新执行，等待重试支持立即执行或停止", async (context) => {
+  const server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
+  context.after(() => server.close());
+  const browser = await chromium.launch();
+  context.after(() => browser.close());
+  const open = async (status, width) => {
+    const page = await browser.newPage({ viewport: { width, height: 840 } });
+    page.setDefaultTimeout(4000);
+    await page.addInitScript(mockDesktop, { status, canResume: true });
+    await page.goto(server.resolvedUrls.local[0]);
+    await page.locator('[data-job-id="3"]').waitFor();
+    return page;
+  };
+  const page = await open("interrupted", 1440);
+  const board = page.getByRole("region", { name: "当前协作进度" });
+  assert.doesNotMatch(await board.innerText(), /执行失败|失败 1/);
+  assert.equal(await board.getByText("已中断", { exact: true }).count(), 2);
+  await page.getByRole("button", { name: /^已中断/ }).click();
+  await page.getByRole("menuitem", { name: /版本发布/ }).click();
+  const job = page.locator('[data-job-id="3"][data-highlighted]');
+  await job.getByRole("button", { name: "继续" }).click();
+  assert.deepEqual(await page.evaluate(() => window.lastAction), { type: "retryJob", id: 3 });
+  const task = page.getByRole("article", { name: /任务 T2/ });
+  await task.getByRole("button", { name: "重新执行" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "重新执行任务" });
+  await dialog.getByRole("button", { name: "取消" }).click();
+  assert.equal(await page.evaluate(() => window.lastAction.type), "retryJob");
+  await task.getByRole("button", { name: "重新执行" }).click();
+  await dialog.getByRole("button", { name: "重新执行" }).click();
+  assert.deepEqual(await page.evaluate(() => window.lastAction), { type: "restartJob", id: 3 });
+  const retry = await open("retrying", 390);
+  const waiting = retry.locator('[data-job-id="3"]');
+  assert.match(await waiting.innerText(), /等待重试 · \d+ 秒/);
+  assert.equal(await waiting.getByRole("button", { name: "立即重试" }).evaluate((button) => getComputedStyle(button).fontSize), "14px");
+  await waiting.getByRole("button", { name: "立即重试" }).click();
+  assert.deepEqual(await retry.evaluate(() => window.lastAction), { type: "retryJob", id: 3 });
+  await waiting.getByRole("button", { name: "停止重试" }).click();
+  assert.deepEqual(await retry.evaluate(() => window.lastAction), { type: "cancelRetry", id: 3 });
+  assert.ok(await retry.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+});
+
+test("从其他群组定位中断任务，缺失会话时仅可确认重新执行", async (context) => {
+  const server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
+  context.after(() => server.close());
+  const browser = await chromium.launch();
+  context.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(4000);
+  await page.addInitScript(mockDesktop, { status: "interrupted", otherGroup: true });
+  await page.goto(server.resolvedUrls.local[0]);
+  await page.getByRole("button", { name: /^已中断/ }).click();
+  await page.getByRole("menuitem", { name: /版本发布/ }).click();
+  const job = page.locator('[data-job-id="3"][data-highlighted]');
+  await job.waitFor();
+  assert.deepEqual(await page.evaluate(() => window.lastAction), { type: "selectGroup", id: "group" });
+  assert.equal(await job.getByRole("button", { name: "继续" }).count(), 0);
+  await job.getByRole("button", { name: "重新执行" }).click();
+  await page.getByRole("alertdialog", { name: "重新执行任务" }).waitFor();
+  assert.equal(await page.evaluate(() => window.lastAction.type), "selectGroup");
+});
 
 test("协作进度使用图标操作，阶段卡片定位回复和执行任务，重试独立生效", async (context) => {
   const server = await preview({ preview: { host: "127.0.0.1", port: 0 } });

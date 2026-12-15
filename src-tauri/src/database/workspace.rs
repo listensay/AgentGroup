@@ -39,6 +39,11 @@ pub(super) struct ReplyJob {
     pub(super) message_id: String,
     pub(super) status: String,
     pub(super) error: Option<String>,
+    pub(super) access_mode: String,
+    pub(super) retry_count: u32,
+    pub(super) retry_at: Option<i64>,
+    pub(super) has_session: bool,
+    pub(super) can_resume: bool,
     pub(super) collaboration_id: Option<i64>,
     pub(super) collaboration_task_id: Option<i64>,
 }
@@ -89,6 +94,9 @@ pub(super) struct Group {
     pub(super) topic: String,
     pub(super) draft: String,
     pub(super) pinned_at: Option<i64>,
+    pub(super) worktree_path: Option<String>,
+    pub(super) worktree_branch: Option<String>,
+    pub(super) worktree_managed: bool,
     pub(super) members: Vec<String>,
     pub(super) jobs: Vec<ReplyJob>,
 }
@@ -113,6 +121,8 @@ pub(super) struct Message {
 
 #[derive(Serialize)]
 pub(crate) struct Workspace {
+    #[serde(rename = "cliTools")]
+    pub(super) cli_tools: Vec<crate::cli::CliTool>,
     pub(super) projects: Vec<Project>,
     pub(super) agents: HashMap<String, Agent>,
     pub(super) roles: &'static [Role],
@@ -164,7 +174,7 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     .collect();
     let mut groups = collect_rows(
         tx,
-        "SELECT id,project_id,name,topic,draft,pinned_at FROM chat_groups ORDER BY pinned_at DESC,rowid DESC",
+        "SELECT id,project_id,name,topic,draft,pinned_at,worktree_path,worktree_branch,worktree_managed FROM chat_groups ORDER BY pinned_at DESC,rowid DESC",
         [],
         |r| {
             Ok(Group {
@@ -174,6 +184,9 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                 topic: r.get(3)?,
                 draft: r.get(4)?,
                 pinned_at: r.get(5)?,
+                worktree_path: r.get(6)?,
+                worktree_branch: r.get(7)?,
+                worktree_managed: r.get(8)?,
                 members: vec![],
                 jobs: vec![],
             })
@@ -193,9 +206,19 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     }
     let jobs = collect_rows(
         tx,
-        "SELECT group_id,id,agent_id,message_id,status,error,collaboration_id,collaboration_task_id FROM reply_jobs ORDER BY id",
+        "SELECT j.group_id,j.id,j.agent_id,j.message_id,
+                CASE WHEN j.status='queued' AND j.retry_at IS NOT NULL THEN 'retrying'
+                     WHEN j.status='failed' AND j.pause_reason='interrupted' THEN 'interrupted'
+                     WHEN j.status='failed' AND j.pause_reason='blocked' THEN 'waiting'
+                     ELSE j.status END,
+                j.error,j.access_mode,j.collaboration_id,j.collaboration_task_id,
+                j.retry_count,j.retry_at,j.session_id,j.session_dir,a.cli,p.path
+         FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
+         JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
+         ORDER BY j.id",
         [],
         |row| {
+            let session = row.get::<_, Option<String>>(11)?;
             Ok((
                 row.get::<_, String>(0)?,
                 ReplyJob {
@@ -204,8 +227,18 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     message_id: row.get(3)?,
                     status: row.get(4)?,
                     error: row.get(5)?,
-                    collaboration_id: row.get(6)?,
-                    collaboration_task_id: row.get(7)?,
+                    access_mode: row.get(6)?,
+                    collaboration_id: row.get(7)?,
+                    collaboration_task_id: row.get(8)?,
+                    retry_count: row.get(9)?,
+                    retry_at: row.get(10)?,
+                    has_session: session.is_some(),
+                    can_resume: crate::replies::session_matches(
+                        &row.get::<_, String>(13)?,
+                        session.as_deref(),
+                        row.get::<_, Option<String>>(12)?.as_deref(),
+                        Path::new(&row.get::<_, String>(14)?),
+                    ),
                 },
             ))
         },
@@ -362,6 +395,7 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
         }
     }
     Ok(Workspace {
+        cli_tools: crate::cli::tools(),
         projects,
         agents,
         roles: ROLES,

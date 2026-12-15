@@ -959,14 +959,77 @@ mod tests {
     }
 
     #[test]
+    fn v13_preserves_sessions_and_projects_recovery_actions_without_sending_ids() -> super::DbResult<()> {
+        let dir = tempfile::tempdir()?;
+        let connection = Connection::open(dir.path().join("workspace.sqlite3"))?;
+        let schema = include_str!("../schema.sql").replace(
+            "cli TEXT NOT NULL DEFAULT 'codex' CHECK (length(trim(cli)) > 0)",
+            "cli TEXT NOT NULL CHECK (cli IN ('codex', 'claude', 'agy'))",
+        );
+        connection.execute_batch(&schema)?;
+        connection.execute_batch(
+            "DROP INDEX jobs_retry_due;
+             ALTER TABLE reply_jobs DROP COLUMN retry_count;
+             ALTER TABLE reply_jobs DROP COLUMN retry_at;
+             ALTER TABLE reply_jobs DROP COLUMN pause_reason;
+             INSERT INTO projects(id,name,path) VALUES ('p','项目','/repo');
+             INSERT INTO chat_groups(id,project_id,name) VALUES ('g','p','协作');
+             INSERT INTO agents(id,name,role,cli) VALUES ('a','美术','设计','agy'),('b','测试','验收','claude');
+             INSERT INTO group_members VALUES ('g','a',0),('g','b',1);
+             INSERT INTO messages(id,group_id,text) VALUES ('m1','g','设计'),('m2','g','排查');
+             INSERT INTO reply_jobs(id,group_id,agent_id,message_id,status,error,session_id,session_dir) VALUES
+             (1,'g','a','m1','running',NULL,'agy:private-123','/repo'),
+             (2,'g','b','m1','queued',NULL,NULL,NULL),
+             (3,'g','b','m2','failed','执行已中断','claude:private-456','/repo');
+             PRAGMA user_version=13;",
+        )?;
+        drop(connection);
+        let db = Database::open(dir.path())?;
+        db.transaction(|tx| {
+            assert_eq!(tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0))?, 0);
+            let read = || -> super::DbResult<serde_json::Value> {
+                Ok(serde_json::to_value(snapshot_raw(tx, db.data_dir())?)?)
+            };
+            let workspace = read()?;
+            assert_eq!(workspace["agents"]["b"]["cli"], "claude");
+            assert_eq!(workspace["cliTools"].as_array().unwrap().len(), crate::cli::ADAPTERS.len());
+            assert!(!workspace.to_string().contains("private-"));
+            let jobs = &workspace["groups"][0]["jobs"];
+            assert_eq!(jobs[0]["status"], "interrupted");
+            assert_eq!(jobs[0]["canResume"], true);
+            assert_eq!(jobs[1]["status"], "waiting");
+            assert_eq!(jobs[2]["status"], "interrupted");
+            tx.execute("UPDATE reply_jobs SET status='queued',pause_reason=NULL,retry_at=123456,retry_count=2 WHERE id=3", [])?;
+            let retry = &read()?["groups"][0]["jobs"][2];
+            assert_eq!(retry["status"], "retrying");
+            assert_eq!(retry["retryCount"], 2);
+            assert_eq!(retry["retryAt"], 123456);
+            apply_change(tx, serde_json::from_str(r#"{"type":"cancelRetry","id":3}"#)?)?;
+            assert_eq!(read()?["groups"][0]["jobs"][2]["status"], "interrupted");
+            tx.execute("UPDATE agents SET cli='agy' WHERE id='b'", [])?;
+            let stale = &read()?["groups"][0]["jobs"][2];
+            assert_eq!(stale["hasSession"], true);
+            assert_eq!(stale["canResume"], false);
+            apply_change(tx, serde_json::from_str(r#"{"type":"restartJob","id":3}"#)?)?;
+            let fresh = &read()?["groups"][0]["jobs"][2];
+            assert_eq!(fresh["status"], "queued");
+            assert_eq!(fresh["hasSession"], false);
+            assert_eq!(fresh["retryCount"], 0);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_job_stops_queued_jobs_for_the_same_request() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE messages(id TEXT PRIMARY KEY, reply_to TEXT);
-                 CREATE TABLE reply_jobs(id INTEGER PRIMARY KEY, message_id TEXT, status TEXT, error TEXT);
+                 CREATE TABLE reply_jobs(id INTEGER PRIMARY KEY, message_id TEXT, status TEXT, error TEXT,
+                                         pause_reason TEXT, retry_at INTEGER);
                  INSERT INTO messages VALUES ('request',NULL),('reply','request'),('other',NULL);
-                 INSERT INTO reply_jobs VALUES
+                 INSERT INTO reply_jobs(id,message_id,status,error) VALUES
                      (1,'reply','running',NULL),
                      (2,'reply','queued',NULL),
                      (3,'other','queued',NULL);",
@@ -992,7 +1055,7 @@ mod tests {
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO reply_jobs VALUES (4,'reply','queued',NULL)",
+            "INSERT INTO reply_jobs(id,message_id,status,error) VALUES (4,'reply','queued',NULL)",
             [],
         )
         .unwrap();

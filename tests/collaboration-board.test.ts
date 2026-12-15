@@ -10,6 +10,7 @@ import {
   resolveTaskLocateTarget,
   selectActiveCollaboration,
   summarizeCollaboration,
+  withJobStatus,
 } from "../src/lib/collaboration.ts";
 
 function makeTask(overrides: Partial<CollaborationTask> & Pick<CollaborationTask, "id" | "taskKey">): CollaborationTask {
@@ -177,6 +178,30 @@ test("isCollaborationCancellable allows planning, active, and failed collaborati
   assert.equal(isCollaborationCancellable("planning"), true);
   assert.equal(isCollaborationCancellable("active"), true);
   assert.equal(isCollaborationCancellable("failed"), true);
+  assert.equal(isCollaborationCancellable("retrying"), true);
+  assert.equal(isCollaborationCancellable("interrupted"), true);
   assert.equal(isCollaborationCancellable("completed"), false);
   assert.equal(isCollaborationCancellable("cancelled"), false);
+});
+
+test("waiting for retry and interruption preserve completed progress without counting a failure", () => {
+  const round = makeCollaboration({
+    id: 1, status: "failed",
+    tasks: [
+      makeTask({ id: 1, taskKey: "T1", status: "completed" }),
+      makeTask({ id: 2, taskKey: "T2", status: "failed" }),
+    ],
+  });
+  for (const status of ["interrupted", "retrying"] as const) {
+    const current = withJobStatus(round, [
+      makeJob({ id: 3, status: "interrupted", collaborationId: 2 }),
+      makeJob({ id: 4, status, collaborationTaskId: 2 }),
+    ])!;
+    assert.equal(current.status, status);
+    const summary = summarizeCollaboration(current);
+    assert.equal(summary.failed, 0);
+    assert.equal(summary[status], 1);
+    assert.equal(summary.progressPercent, 50);
+    assert.equal(round.tasks[1].status, "failed");
+  }
 });

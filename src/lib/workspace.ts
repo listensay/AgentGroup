@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { CliTool } from "./cli";
 import type { GitChangeScope, GitFileDiff, ProjectGitOverview } from "./git-changes";
 import type {
   AgentCatalog,
   AgentProfile,
   Collaboration,
   Group,
+  JobAction,
   MemberRole,
   Message,
   MessageAttachment,
@@ -19,6 +21,7 @@ import type {
 } from "./chat";
 
 interface Workspace {
+  cliTools: CliTool[];
   agents: AgentCatalog;
   roles: MemberRole[];
   projects: Project[];
@@ -37,7 +40,7 @@ export type Change =
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
   | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
-  | { type: "retryJob" | "dismissJob"; id: number }
+  | { type: JobAction | "dismissJob"; id: number }
   | { type: "cancelCollaboration"; id: number };
 
 const oldWorkspaceKey = "agentgroup.workspace.v1";
@@ -195,7 +198,7 @@ export function useWorkspace() {
           unsaved.current.delete(action.groupId);
         }
         publish(data);
-        if (action.type === "retryJob") {
+        if (action.type === "retryJob" || action.type === "restartJob") {
           setReplyProgress((current) => {
             const next = { ...current };
             delete next[action.id];

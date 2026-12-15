@@ -2,11 +2,11 @@ import type { ReactNode } from "react";
 import antigravityIcon from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeCodeIcon from "@lobehub/icons-static-svg/icons/claudecode-color.svg";
 import codexIcon from "@lobehub/icons-static-svg/icons/codex-color.svg";
-import { Bot, MessagesSquare } from "lucide-react";
+import { Bot, MessagesSquare, Terminal } from "lucide-react";
 import { Avatar as AvatarRoot, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { avatarUrl } from "@/lib/avatars";
 import { SELF_NAME, type AgentProfile } from "@/lib/chat";
-import { cliName, type CliId } from "@/lib/cli";
+import { useCliName, type CliId } from "@/lib/cli";
 import { cn } from "@/lib/utils";
 
 export function Avatar({ own = false, avatar, className }: { own?: boolean; avatar?: number | null; className?: string }) {
@@ -26,9 +26,11 @@ const cliIcons: Record<CliId, string> = {
 };
 
 export function CliIdentity({ cli, model }: Pick<AgentProfile, "cli" | "model">) {
+  const cliName = useCliName();
+  const icon = cliIcons[cli];
   return (
     <div className="flex items-center gap-2.5">
-      <img src={cliIcons[cli]} alt="" className="size-6 shrink-0" />
+      {icon ? <img src={icon} alt="" className="size-6 shrink-0" /> : <Terminal aria-hidden="true" className="size-6 shrink-0" />}
       <div className="grid min-w-0 gap-1 whitespace-normal wrap-anywhere">
         <span>{cliName(cli)}</span>
         <small className="text-caption text-muted-foreground">{model ?? "CLI 默认"}</small>

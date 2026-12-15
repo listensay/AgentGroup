@@ -6,6 +6,12 @@ import { preview } from "vite";
 function mockDesktop() {
   const workspace = {
     projects: [], groups: [], roles: [], messages: [], collaborations: [], imported: true,
+    cliTools: [
+      { command: "codex", name: "Codex CLI", mcpFormat: "TOML" },
+      { command: "claude", name: "Claude Code CLI", mcpFormat: "JSON" },
+      { command: "agy", name: "Agy CLI", mcpFormat: "JSON" },
+      { command: "demo", name: "Demo CLI", mcpFormat: "TOML" },
+    ],
     agents: { developer: { name: "开发", role: "代码实现", avatar: 24, cli: "codex", model: "custom" } },
   };
   let failOnce = true;
@@ -15,6 +21,7 @@ function mockDesktop() {
     async invoke(command, args) {
       if (command === "get_workspace") return workspace;
       if (command === "check_app_update") return { available: false };
+      if (command === "detect_cli_environment") return { demo: "installed" };
       if (command === "get_cli_models") {
         if (args.cli === "claude" && failOnce) {
           failOnce = false;
@@ -67,4 +74,13 @@ test("Bot 表单保留自定义模型，切换 CLI 后支持重试、选择和�
   await button("保存").click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(await page.evaluate(() => window.savedProfile.model), undefined);
+  await button("编辑 开发").click();
+  await dialog.getByRole("radio", { name: /Demo CLI/ }).click();
+  await model.getByText("CLI 默认（demo）").waitFor();
+  await button("保存").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.savedProfile.cli), "demo");
+  await page.getByText("Demo CLI", { exact: true }).waitFor();
+  await button("设置").click();
+  await page.getByRole("row", { name: /Demo CLI.*已安装/ }).waitFor();
 });

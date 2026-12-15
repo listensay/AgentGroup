@@ -8,7 +8,7 @@ CREATE TABLE agents (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
     name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0),
     role TEXT NOT NULL CHECK (length(trim(role)) > 0),
-    cli TEXT NOT NULL CHECK (cli IN ('codex', 'claude', 'agy')),
+    cli TEXT NOT NULL DEFAULT 'codex' CHECK (length(trim(cli)) > 0),
     model TEXT,
     avatar INTEGER CHECK (avatar BETWEEN 1 AND 100)
 );
@@ -18,7 +18,10 @@ CREATE TABLE chat_groups (
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
     topic TEXT NOT NULL DEFAULT '',
     draft TEXT NOT NULL DEFAULT '',
-    pinned_at INTEGER
+    pinned_at INTEGER,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    worktree_managed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX groups_in_project ON chat_groups(project_id);
 CREATE TABLE group_members (
@@ -100,12 +103,39 @@ CREATE TABLE reply_jobs (
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'failed')),
     error TEXT,
     session_id TEXT,
+    session_dir TEXT,
+    session_message_id TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER,
+    pause_reason TEXT CHECK (pause_reason IN ('interrupted','blocked')),
     collaboration_id INTEGER REFERENCES collaborations(id) ON DELETE CASCADE,
     collaboration_task_id INTEGER REFERENCES collaboration_tasks(id) ON DELETE CASCADE,
+    access_mode TEXT NOT NULL DEFAULT 'write' CHECK (access_mode IN ('read_only', 'write')),
     FOREIGN KEY (group_id, agent_id) REFERENCES group_members(group_id, agent_id) ON DELETE CASCADE,
     UNIQUE (message_id, agent_id)
 );
 CREATE INDEX jobs_in_group ON reply_jobs(group_id, status);
+CREATE INDEX jobs_retry_due ON reply_jobs(retry_at) WHERE retry_at IS NOT NULL;
+CREATE TABLE group_context_summaries (
+    group_id TEXT PRIMARY KEY NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL DEFAULT '',
+    covered_until_rowid INTEGER NOT NULL DEFAULT 0,
+    covered_message_count INTEGER NOT NULL DEFAULT 0,
+    last_attempted_rowid INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'queued', 'running', 'failed')),
+    error TEXT,
+    updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+CREATE TABLE group_cli_sessions (
+    group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    cli TEXT NOT NULL CHECK (length(trim(cli)) > 0),
+    session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0),
+    working_dir TEXT NOT NULL CHECK (length(trim(working_dir)) > 0),
+    updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
+    PRIMARY KEY (group_id, agent_id, cli)
+);
+CREATE INDEX group_cli_sessions_in_group ON group_cli_sessions(group_id);
 CREATE TABLE group_naming_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_id TEXT NOT NULL UNIQUE REFERENCES chat_groups(id) ON DELETE CASCADE,
@@ -120,4 +150,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 10;
+PRAGMA user_version = 14;

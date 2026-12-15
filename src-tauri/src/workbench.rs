@@ -12,10 +12,13 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::process::Command;
 
-use crate::database::{Database, DbResult};
+use crate::{
+    cli::{self, Adapter, Driver},
+    database::{Database, DbResult},
+};
 
 pub(crate) struct Workbench {
-    pub cli: String,
+    pub adapter: &'static Adapter,
     home: PathBuf,
     pub config_dir: PathBuf,
     pub skills: PathBuf,
@@ -137,21 +140,17 @@ impl Workbench {
     }
 
     pub fn open(home: PathBuf, cli: &str) -> DbResult<Self> {
-        let (dir, mcp_name) = match cli {
-            "codex" => (".codex", "config.toml"),
-            "claude" => (".claude", "mcp.json"),
-            "agy" => ("workspace/.agents", "mcp_config.json"),
-            _ => return Err("不支持的 CLI".into()),
-        };
-        let config_dir = home.join(dir);
+        let adapter = cli::adapter(cli)?;
+        let config_dir = home.join(adapter.config);
+        let mcp_name = adapter.mcp;
         let mcp = config_dir.join(mcp_name);
-        let skills = if cli == "codex" {
+        let skills = if adapter.driver == Driver::Codex {
             home.join(".agents/skills")
         } else {
             config_dir.join("skills")
         };
         fs::create_dir_all(&config_dir)?;
-        if cli == "agy" {
+        if adapter.driver == Driver::Agy {
             let previous = home.join(".gemini/config");
             for name in [mcp_name, "hooks.json", "skills"] {
                 let source = previous.join(name);
@@ -168,7 +167,7 @@ impl Workbench {
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         }
         if !mcp.exists() {
-            let text = if cli == "codex" {
+            let text = if adapter.driver == Driver::Codex {
                 let mut config = provider_config()?;
                 config.insert("mcp_servers".into(), toml::Value::Table(toml::Table::new()));
                 toml::to_string_pretty(&config)?
@@ -178,7 +177,7 @@ impl Workbench {
             atomic_write(&mcp, &text)?;
         }
         Ok(Self {
-            cli: cli.into(),
+            adapter,
             home,
             config_dir,
             skills,
@@ -187,7 +186,7 @@ impl Workbench {
     }
 
     fn environment(&self) -> Vec<(&'static str, PathBuf)> {
-        if self.cli == "agy" {
+        if self.adapter.driver == Driver::Agy {
             return Vec::new();
         }
         let mut vars = vec![
@@ -203,9 +202,9 @@ impl Workbench {
             ("APPDATA", self.home.join("AppData/Roaming")),
             ("LOCALAPPDATA", self.home.join("AppData/Local")),
         ]);
-        match self.cli.as_str() {
-            "codex" => vars.push(("CODEX_HOME", self.config_dir.clone())),
-            "claude" => vars.push(("CLAUDE_CONFIG_DIR", self.config_dir.clone())),
+        match self.adapter.driver {
+            Driver::Codex => vars.push(("CODEX_HOME", self.config_dir.clone())),
+            Driver::Claude => vars.push(("CLAUDE_CONFIG_DIR", self.config_dir.clone())),
             _ => (),
         }
         vars
@@ -233,7 +232,7 @@ impl Workbench {
         project: &Path,
         control: &Path,
     ) -> DbResult<()> {
-        self.for_task_with_dirs(command, project, control, &[])
+        self.for_task_with_dirs(command, project, control, &[], false)
     }
 
     pub fn for_task_with_dirs(
@@ -242,17 +241,18 @@ impl Workbench {
         project: &Path,
         control: &Path,
         extra_dirs: &[&Path],
+        track_input: bool,
     ) -> DbResult<()> {
         self.configure(command, project);
-        match self.cli.as_str() {
-            "codex" => Self::codex_task(command, project, extra_dirs),
-            "claude" => self.claude_task(command, project, control, extra_dirs),
-            "agy" => self.agy_task(command, project, control, extra_dirs),
-            _ => unreachable!(),
+        match self.adapter.driver {
+            Driver::Codex => self.codex_task(command, project, extra_dirs),
+            Driver::Claude => self.claude_task(command, project, control, extra_dirs, track_input),
+            Driver::Agy => self.agy_task(command, project, control, extra_dirs, track_input),
         }
     }
 
     fn codex_task(
+        &self,
         command: &mut Command,
         project: &Path,
         extra_dirs: &[&Path],
@@ -269,7 +269,7 @@ impl Workbench {
             .arg("-c")
             .arg(format!("shell_environment_policy.set={tool_env}"));
         command
-            .args(["--dangerously-bypass-approvals-and-sandbox", "--add-dir"])
+            .args([self.adapter.permission_flag, "--add-dir"])
             .arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
@@ -283,9 +283,12 @@ impl Workbench {
         project: &Path,
         control: &Path,
         extra_dirs: &[&Path],
+        track_input: bool,
     ) -> DbResult<()> {
         let hook = format!("{} --reply-hook {}", shell_quote(&env::current_exe()?.to_string_lossy()), shell_quote(&control.to_string_lossy()));
-        let hooks: serde_json::Map<String, Value> = ["Stop", "StopFailure", "Interrupt"].into_iter()
+        let hooks: serde_json::Map<String, Value> = ["SessionStart", "Stop", "StopFailure", "Interrupt"]
+            .into_iter()
+            .chain(track_input.then_some("UserPromptSubmit"))
             .map(|event| (event.into(), json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}])))
             .collect();
         let existing: HashSet<OsString> = command
@@ -300,7 +303,7 @@ impl Workbench {
             .envs(provider_env)
             .arg("--mcp-config")
             .arg(&self.mcp)
-            .args(["--dangerously-skip-permissions", "--add-dir"])
+            .args([self.adapter.permission_flag, "--add-dir"])
             .arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
@@ -321,6 +324,7 @@ impl Workbench {
         project: &Path,
         control: &Path,
         extra_dirs: &[&Path],
+        track_input: bool,
     ) -> DbResult<()> {
         let workspace = self.config_dir.parent().unwrap();
         let reply_server = json!({"command":env::current_exe()?,"args":["--reply-control"]});
@@ -335,14 +339,19 @@ impl Workbench {
             Err(error) => return Err(error.into()),
         };
         let hook = json!({"type":"command","command":format!("{} --reply-hook", shell_quote(&env::current_exe()?.to_string_lossy())),"timeout":5});
-        hooks.as_object_mut().ok_or("Hooks 配置必须是对象")?.insert("agentgroup_reply".into(), json!({
+        let mut events = json!({
             "SessionStart":[hook.clone()],
-            "Stop":[hook]
-        }));
+            "Stop":[hook.clone()]
+        });
+        if track_input {
+            events["PreInvocation"] = json!([hook]);
+        }
+        hooks.as_object_mut().ok_or("Hooks 配置必须是对象")?
+            .insert("agentgroup_reply".into(), events);
         atomic_write(&hook_path, &hooks.to_string())?;
         command
             .env("AGENTGROUP_REPLY_CONTROL", control)
-            .args(["--dangerously-skip-permissions", "--add-dir"])
+            .args([self.adapter.permission_flag, "--add-dir"])
             .arg(project)
             .arg("--add-dir")
             .arg(workspace);
@@ -354,14 +363,14 @@ impl Workbench {
 
     fn read_mcp(&self) -> DbResult<String> {
         let text = fs::read_to_string(&self.mcp)?;
-        if self.cli == "agy" {
+        if self.adapter.driver == Driver::Agy {
             let mut config: Value = serde_json::from_str(&text)?;
             if let Some(servers) = config["mcpServers"].as_object_mut() {
                 servers.remove("agentgroup_reply");
             }
             return Ok(serde_json::to_string_pretty(&config)?);
         }
-        if self.cli != "codex" {
+        if self.adapter.driver != Driver::Codex {
             return Ok(text);
         }
         let mut config: toml::Table = toml::from_str(&text)?;
@@ -370,7 +379,7 @@ impl Workbench {
     }
 
     fn save_mcp(&self, text: &str) -> DbResult<()> {
-        if self.cli == "codex" {
+        if self.adapter.driver == Driver::Codex {
             let mut input: toml::Table = toml::from_str(text).map_err(|_| "TOML 格式无效")?;
             let servers = input.remove("mcp_servers").ok_or("缺少 mcp_servers 配置")?;
             let table = servers.as_table().ok_or("mcp_servers 必须是表")?;
@@ -394,7 +403,7 @@ impl Workbench {
             {
                 return Err("MCP 服务器配置无效".into());
             }
-            if self.cli == "agy" {
+            if self.adapter.driver == Driver::Agy {
                 let current: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
                 if let Some(reply) = current["mcpServers"].get("agentgroup_reply") {
                     config["mcpServers"].as_object_mut().unwrap()
@@ -409,12 +418,10 @@ impl Workbench {
     }
 
     fn login_command(&self) -> String {
-        let login = match self.cli.as_str() {
-            "claude" => "auth login",
-            "codex" => "login",
-            "agy" => return "agy login".into(),
-            _ => "",
-        };
+        let login = self.adapter.login;
+        if self.adapter.driver == Driver::Agy {
+            return format!("{} {login}", self.adapter.name);
+        }
         #[cfg(not(windows))]
         {
             let vars: Vec<_> = self
@@ -425,7 +432,7 @@ impl Workbench {
                 })
                 .collect();
             let home = self.home.to_string_lossy().replace('\'', "'\\''");
-            let invocation = format!("{} {login}", self.cli);
+            let invocation = format!("{} {login}", self.adapter.name);
             format!(
                 "(cd '{home}' && env {} {})",
                 vars.join(" "),
@@ -434,7 +441,7 @@ impl Workbench {
         }
         #[cfg(windows)]
         {
-            let invocation = format!("{} {login}", self.cli);
+            let invocation = format!("{} {login}", self.adapter.name);
             let mut script = format!(
                 "$p = New-Object Diagnostics.ProcessStartInfo\n$p.FileName = (Get-Process -Id $PID).Path\n$p.Arguments = '-NoProfile -Command \"& {}\"'\n$p.UseShellExecute = $false\n",
                 invocation.trim_end()
@@ -546,7 +553,9 @@ mod tests {
                     assert_eq!(settings["sandbox"]["enabled"], false);
                     assert!(args.windows(2).any(|pair| pair[0] == "--mcp-config" && Path::new(&pair[1]) == bench.mcp));
                     let hooks = settings["hooks"].as_object().unwrap();
-                    assert!(hooks.contains_key("Stop") && hooks.contains_key("StopFailure") && hooks.contains_key("Interrupt"));
+                    for event in ["SessionStart", "Stop", "StopFailure", "Interrupt"] {
+                        assert!(hooks.contains_key(event));
+                    }
                     assert!(!hooks.contains_key("PostToolUseFailure"));
                 } else {
                     assert!(!args.iter().any(|arg| arg == "--settings"));

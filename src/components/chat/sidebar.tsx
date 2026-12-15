@@ -1,6 +1,6 @@
 import { useRef, useState, type RefObject } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { Bot, ChevronRight, CircleAlert, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
+import { Bot, ChevronRight, CircleAlert, CirclePause, Clock, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -10,7 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { groupJobStatus, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
+import { groupJobStatus, JOB_STATUS_LABEL, type AgentCatalog, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
 
 export type Page = "chat" | "members" | "settings";
 type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
@@ -18,6 +18,8 @@ type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
 interface SidebarProps {
   projects: Project[];
   groups: Group[];
+  agents: AgentCatalog;
+  onLocateJob: (group: Group, id: number) => void;
   selected?: string;
   page: Page;
   updateAvailable?: boolean;
@@ -51,12 +53,19 @@ function GroupStatusMark({ status }: { status: GroupJobStatus }) {
         className="ml-auto inline-flex shrink-0 items-center text-cobalt"
         data-group-status="running"
         role="status"
-        aria-label="运行中"
-        title="运行中"
+        aria-label={JOB_STATUS_LABEL[status]}
+        title={JOB_STATUS_LABEL[status]}
       >
         <Spinner className="size-3.5" aria-hidden="true" />
       </span>
     );
+  }
+  if (status === "interrupted" || status === "retrying" || status === "waiting" || status === "queued") {
+    const Icon = status === "interrupted" ? CirclePause : Clock;
+    return <span className="ml-auto inline-flex shrink-0 text-muted-foreground" data-group-status={status}
+      role="status" aria-label={JOB_STATUS_LABEL[status]} title={JOB_STATUS_LABEL[status]}>
+      <Icon className="size-3.5" aria-hidden="true" />
+    </span>;
   }
   if (status === "failed") {
     return (
@@ -198,7 +207,10 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
   );
 }
 
-export function Sidebar({ projects, groups, selected, page, updateAvailable, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+export function Sidebar({ projects, groups, agents, onLocateJob, selected, page, updateAvailable, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+  const interrupted = groups.flatMap((group) =>
+    group.jobs.filter((job) => job.status === "interrupted").map((job) => ({ group, job })),
+  );
   const isMac = navigator.userAgent.includes("Macintosh");
   const nativeMacWindow = isTauri() && isMac;
   const searchTitle = `搜索项目、群组或消息 (${isMac ? "⌘K" : "Ctrl+K"})`;
@@ -218,6 +230,24 @@ export function Sidebar({ projects, groups, selected, page, updateAvailable, onS
             <Search aria-hidden="true" />
           </Button>
         </div>
+        {interrupted.length > 0 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="ghost" className="mx-4 h-9 justify-start gap-2 px-2 text-sm">
+                <CirclePause aria-hidden="true" />已中断
+                <span className="ml-auto tabular-nums text-muted-foreground">{interrupted.length}</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-64 max-w-[calc(100vw-2rem)]">
+              {interrupted.map(({ group, job }) => (
+                <DropdownMenuItem key={job.id} onSelect={() => onLocateJob(group, job.id)}>
+                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                  <span className="max-w-28 truncate text-muted-foreground">{agents[job.agentId]?.name}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
         <div className="mx-4 mt-2 flex min-h-9 items-center justify-between gap-2 pl-2">
           <h2 className="font-sans text-body-sm font-semibold">项目</h2>
           <Button type="button" variant="ghost" size="icon-sm" aria-label="新建项目"

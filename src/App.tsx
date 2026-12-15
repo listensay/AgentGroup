@@ -15,6 +15,7 @@ import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { formatFileRef, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
+import { CliTools } from "@/lib/cli";
 import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
 import { useUpdates } from "@/lib/updates";
 
@@ -55,7 +56,7 @@ function App() {
   const dialogOpener = useRef<HTMLButtonElement | null>(null);
   const movingFromSheet = useRef(false);
   const searchProjectTarget = useRef<string | null>(null);
-  const pendingGroupLocate = useRef<{ groupId: string; messageId: string } | null>(null);
+  const pendingGroupLocate = useRef<{ groupId: string; target: LocateTarget } | null>(null);
   const pendingImagesRef = useRef(pendingImages);
   const locateNonce = useRef(0);
   const group = groups.find((entry) => entry.id === selected);
@@ -97,9 +98,9 @@ function App() {
 
   useEffect(() => {
     if (group && pendingGroupLocate.current?.groupId === group.id) {
-      const { messageId } = pendingGroupLocate.current;
+      const { target } = pendingGroupLocate.current;
       pendingGroupLocate.current = null;
-      locateConversationTarget({ kind: "message", id: messageId });
+      locateConversationTarget(target);
       return;
     }
     setLocateTarget(null);
@@ -318,7 +319,7 @@ function App() {
       return;
     }
     void toggleProject(hit.projectId, false);
-    pendingGroupLocate.current = { groupId: hit.groupId, messageId: hit.id };
+    pendingGroupLocate.current = { groupId: hit.groupId, target: { kind: "message", id: hit.id } };
     if (!await selectGroup(hit.groupId)) {
       pendingGroupLocate.current = null;
     }
@@ -410,6 +411,18 @@ function App() {
       page={page}
       updateAvailable={updates.report?.available}
       onSelect={selectGroup}
+      agents={agents}
+      onLocateJob={async (source, id) => {
+        const target: LocateTarget = { kind: "job", id };
+        if (source.id === selected) {
+          navigate("chat");
+          locateConversationTarget(target);
+          return;
+        }
+        void toggleProject(source.projectId, false);
+        pendingGroupLocate.current = { groupId: source.id, target };
+        if (!await selectGroup(source.id)) pendingGroupLocate.current = null;
+      }}
       onSearch={(trigger) => {
         movingFromSheet.current = navigationOpen;
         dialogOpener.current = movingFromSheet.current ? navigationRef.current : trigger;
@@ -446,7 +459,7 @@ function App() {
       onAddMembers={(trigger) => openGroupDialog({ type: "add-group-members", id: group.id }, trigger)}
       onLocate={locateConversationTarget}
       onCancelCollaboration={(id) => change({ type: "cancelCollaboration", id })}
-      onRetryJob={(id) => change({ type: "retryJob", id })}
+      onRetryJob={(id, type = "retryJob") => change({ type, id })}
     />
   );
   const navigation = (
@@ -464,6 +477,7 @@ function App() {
   }
 
   return (
+    <CliTools value={workspace.cliTools ?? []}>
     <Sheet open={navigationOpen} onOpenChange={(open) => changeSheet("groups", open)}>
       {store.error && <div role="alert" className="fixed inset-x-4 top-3 z-[70] mx-auto flex w-fit max-w-[90vw] items-center gap-3 rounded-md border border-destructive bg-popover px-4 py-2 text-body-sm text-destructive">
         <span className="wrap-anywhere">{store.error}</span><Button type="button" size="icon-sm" variant="ghost" aria-label="关闭提示" onClick={store.clearError}><X /></Button>
@@ -513,7 +527,7 @@ function App() {
                   onSend={() => sendGroupMessage(group.id)}
                   onMention={mention}
                   replyProgress={replyProgress}
-                  onRetry={(id) => change({ type: "retryJob", id })}
+                  onRetry={(id, type = "retryJob") => change({ type, id })}
                   onDismissJob={(id) => change({ type: "dismissJob", id })}
                 />
                 <aside className="col-start-2 row-span-full min-h-0 min-w-0 border-l border-separator bg-background max-sm:hidden" aria-label="群组详情">{details}</aside>
@@ -593,6 +607,7 @@ function App() {
         </FormDialog>
       )}
     </Sheet>
+    </CliTools>
   );
 }
 

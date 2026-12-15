@@ -13,7 +13,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cliTools, type CliId } from "@/lib/cli";
+import { useCliTools, type CliId } from "@/lib/cli";
 import { randomAvatar } from "@/lib/avatars";
 import { agentsByName, type AgentCatalog, type AgentId, type AgentProfile, type MemberRole } from "@/lib/chat";
 import { cn } from "@/lib/utils";
@@ -40,7 +40,8 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
   const [name, setName] = useState(profile?.name ?? "");
   const [avatar, setAvatar] = useState(() => profile?.avatar ?? randomAvatar());
   const [role, setRole] = useState(profile?.role ?? "");
-  const [cli, setCli] = useState<CliId>(profile?.cli ?? "codex");
+  const cliTools = useCliTools();
+  const [cli, setCli] = useState<CliId>(profile?.cli ?? cliTools[0]?.command ?? "");
   const [model, setModel] = useState(profile?.model ?? "");
   const [models, setModels] = useState<CliModel[]>([]);
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
@@ -66,7 +67,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
   const duplicate = Object.entries(agents).some(([otherId, agent]) =>
     otherId !== id && agent.name.toLowerCase() === name.trim().toLowerCase(),
   );
-  const canSave = !!name.trim() && !!role.trim() && !duplicate;
+  const canSave = !!name.trim() && !!role.trim() && !duplicate && cliTools.some((tool) => tool.command === cli);
   const defaultModelLabel = defaultModel ? `CLI 默认（${defaultModel}）` : "CLI 默认";
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -99,7 +100,7 @@ function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
       <FieldSet>
         <FieldLegend id={`${formId}-cli`} variant="label">CLI</FieldLegend>
         <RadioGroup aria-labelledby={`${formId}-cli`} className="gap-2" value={cli}
-          onValueChange={(value) => { setCli(value as CliId); setModel(""); }}>
+          onValueChange={(value) => { setCli(value); setModel(""); }}>
           {cliTools.map(({ command, name: toolName }) => (
             <Label key={command} htmlFor={`${formId}-${command}`} className={cn(
               "cursor-pointer justify-start gap-3 rounded-nav border px-3 py-2.5 transition-colors",

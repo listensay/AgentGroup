@@ -312,14 +312,10 @@ pub(crate) fn try_resume_on_user_message(
             || (continuation && collab.participants.iter().any(|participant| participant == target))
     };
 
-    if !should_resume {
+    if !should_resume || (tasks.is_empty() && collab.coordinator_id.is_none()) {
         return Ok(false);
     }
 
-    tx.execute(
-        "DELETE FROM reply_jobs WHERE collaboration_id=? AND status='failed'",
-        [collab_id],
-    )?;
     tx.execute(
         "UPDATE collaborations
          SET anchor_message_id=?, continuation_note=?, updated_at=CAST(unixepoch('subsec') * 1000 AS INTEGER)
@@ -328,23 +324,35 @@ pub(crate) fn try_resume_on_user_message(
     )?;
 
     if tasks.is_empty() {
-        let Some(coordinator_id) = collab.coordinator_id else {
-            return Ok(false);
-        };
         touch_collaboration(tx, collab_id, "planning")?;
         tx.execute(
             "INSERT INTO reply_jobs(group_id,agent_id,message_id,collaboration_id) VALUES (?,?,?,?)",
-            params![group_id, coordinator_id, new_message_id, collab_id],
+            params![group_id, collab.coordinator_id, new_message_id, collab_id],
         )?;
-        return Ok(true);
+    } else {
+        tx.execute(
+            "UPDATE collaboration_tasks SET status='waiting', error=NULL WHERE collaboration_id=? AND status='failed'",
+            [collab_id],
+        )?;
+        touch_collaboration(tx, collab_id, "active")?;
+        schedule_next_task(tx, collab_id)?;
     }
 
     tx.execute(
-        "UPDATE collaboration_tasks SET status='waiting', error=NULL WHERE collaboration_id=? AND status='failed'",
+        "UPDATE reply_jobs AS next
+         SET session_id=prev.session_id, session_dir=prev.session_dir,
+             session_message_id=coalesce(prev.session_message_id,prev.message_id)
+         FROM reply_jobs AS prev
+         WHERE next.collaboration_id=? AND next.message_id=? AND next.status='queued'
+           AND prev.collaboration_id=next.collaboration_id AND prev.message_id=?
+           AND prev.status='failed' AND prev.session_id IS NOT NULL
+           AND prev.agent_id=next.agent_id AND prev.collaboration_task_id IS next.collaboration_task_id",
+        params![collab_id, new_message_id, collab.anchor_message_id],
+    )?;
+    tx.execute(
+        "DELETE FROM reply_jobs WHERE collaboration_id=? AND status='failed'",
         [collab_id],
     )?;
-    touch_collaboration(tx, collab_id, "active")?;
-    schedule_next_task(tx, collab_id)?;
     Ok(true)
 }
 

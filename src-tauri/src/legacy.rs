@@ -96,6 +96,7 @@ pub(crate) async fn import_workspace(
             if member.deleted {
                 continue;
             }
+            crate::cli::adapter(&profile.cli)?;
             if profile.avatar.is_some_and(|avatar| !(1..=100).contains(&avatar)) {
                 return Err("头像无效".into());
             }
