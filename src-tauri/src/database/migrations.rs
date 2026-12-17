@@ -192,7 +192,7 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
         }
         tx.execute_batch(
             "UPDATE reply_jobs AS job
-             SET session_dir=project.path, session_message_id=coalesce(message.reply_to,message.id)
+             SET session_dir=coalesce(grp.worktree_path,project.path), session_message_id=coalesce(message.reply_to,message.id)
              FROM chat_groups AS grp JOIN projects AS project ON project.id=grp.project_id
              JOIN messages AS message ON message.group_id=grp.id
              WHERE job.session_id IS NOT NULL AND job.group_id=grp.id AND job.message_id=message.id;

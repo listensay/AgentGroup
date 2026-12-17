@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { FolderOpen, X } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -13,8 +13,20 @@ import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor } from "@/components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { agentsByName, type AgentCatalog, type AgentId, type Group, type MemberRole, type Project } from "@/lib/chat";
+import {
+  agentsByName,
+  groupWorktreeLabel,
+  type AgentCatalog,
+  type AgentId,
+  type Group,
+  type MemberRole,
+  type Project,
+  type ProjectWorktreesReport,
+  type WorktreeConfig,
+} from "@/lib/chat";
+import { listProjectWorktrees } from "@/lib/workspace";
 import { MemberIdentity } from "./identity";
 import { useMentionInput } from "./use-mention-input";
 
@@ -138,7 +150,11 @@ function directoryName(path: string) {
   return normalized.split(/[\\/]/).at(-1) ?? "";
 }
 
-export type GroupFields = Pick<Group, "name" | "topic" | "members">;
+export type GroupFields = Pick<Group, "name" | "topic" | "members"> & {
+  worktree?: WorktreeConfig;
+};
+
+type WorktreeSelectionMode = "keep" | "main" | "create" | "existing";
 
 export function AddGroupMembersForm({ group, agents, onAdd, onOpenMembers }: {
   group: Group;
@@ -209,8 +225,9 @@ function GroupTopicInput({ agents, members, topic, onChange, busy }: {
   );
 }
 
-export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
+export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembers }: {
   group?: Group;
+  projectId: string;
   agents: AgentCatalog;
   roles: MemberRole[];
   onSave: (fields: GroupFields) => Promise<void>;
@@ -226,11 +243,56 @@ export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
     const defaults = roles.map(({ id }) => id).filter((id) => id !== "assistant" && agents[id]);
     return [...new Set([...defaults, ...available.map(([id]) => id)])];
   });
-  const canSave = (group ? name : topic).trim().length > 0;
+  const hasCurrentWorktree = Boolean(group?.worktreePath);
+  const currentWorktreeLabel = group ? groupWorktreeLabel(group) : null;
+  const hasRunningJob = group?.jobs.some((job) => job.status === "running") ?? false;
+  const [worktreeReport, setWorktreeReport] = useState<ProjectWorktreesReport | null>(null);
+  const [worktreeMode, setWorktreeMode] = useState<WorktreeSelectionMode>(
+    hasCurrentWorktree ? "keep" : "main",
+  );
+  const [worktreeBranch, setWorktreeBranch] = useState("");
+  const [selectedWorktreePath, setSelectedWorktreePath] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void listProjectWorktrees(projectId)
+      .then((report) => {
+        if (!cancelled) setWorktreeReport(report);
+      })
+      .catch(() => {
+        if (!cancelled) setWorktreeReport(null);
+      });
+    return () => { cancelled = true; };
+  }, [projectId]);
+
+  const linkedWorktrees = (worktreeReport?.worktrees ?? []).filter(
+    (entry) => !entry.isMain && !entry.prunable && entry.exists,
+  );
+  const showWorktreeSection = Boolean(worktreeReport?.isRepo || hasCurrentWorktree);
+  const effectiveExistingPath = selectedWorktreePath || linkedWorktrees[0]?.path || "";
+  const worktreeValid = worktreeMode !== "existing" || effectiveExistingPath.trim().length > 0;
+  const canSave = (group ? name : topic).trim().length > 0 && worktreeValid;
+
+  function buildWorktreeConfig(): WorktreeConfig | undefined {
+    if (worktreeMode === "keep") return undefined;
+    if (worktreeMode === "main") return hasCurrentWorktree ? { mode: "none" } : undefined;
+    if (worktreeMode === "create") {
+      const branch = worktreeBranch.trim();
+      return branch ? { mode: "create", branch } : { mode: "create" };
+    }
+    return { mode: "existing", path: effectiveExistingPath };
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (canSave) void run(() => onSave({ name: (group ? name : topic).trim(), topic: topic.trim(), members }));
+    if (!canSave) return;
+    const worktree = showWorktreeSection ? buildWorktreeConfig() : undefined;
+    void run(() => onSave({
+      name: (group ? name : topic).trim(),
+      topic: topic.trim(),
+      members,
+      ...(worktree ? { worktree } : {}),
+    }));
   }
 
   return (
@@ -248,6 +310,63 @@ export function GroupForm({ group, agents, roles, onSave, onOpenMembers }: {
         </Field>
       ) : (
         <GroupTopicInput agents={agents} members={members} topic={topic} onChange={setTopic} busy={busy} />
+      )}
+      {showWorktreeSection && (
+        <Field>
+          <FieldLabel htmlFor={`${formId}-worktree`}>工作目录</FieldLabel>
+          <Select
+            value={worktreeMode}
+            disabled={busy || hasRunningJob}
+            onValueChange={(value) => setWorktreeMode(value as WorktreeSelectionMode)}
+          >
+            <SelectTrigger id={`${formId}-worktree`} aria-label="工作目录">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {hasCurrentWorktree && (
+                <SelectItem value="keep">
+                  当前 · {currentWorktreeLabel ?? "Worktree"}
+                </SelectItem>
+              )}
+              <SelectItem value="main">主目录</SelectItem>
+              {worktreeReport?.isRepo && (
+                <SelectItem value="create">新建 Worktree</SelectItem>
+              )}
+              {linkedWorktrees.length > 0 && (
+                <SelectItem value="existing">已有 Worktree</SelectItem>
+              )}
+            </SelectContent>
+          </Select>
+          {worktreeMode === "create" && (
+            <Input
+              className="h-10 px-3 py-2 text-body-sm"
+              id={`${formId}-worktree-branch`}
+              value={worktreeBranch}
+              disabled={busy || hasRunningJob}
+              onChange={(event) => setWorktreeBranch(event.target.value)}
+              placeholder="分支名（可选）"
+              maxLength={120}
+            />
+          )}
+          {worktreeMode === "existing" && linkedWorktrees.length > 0 && (
+            <Select
+              value={effectiveExistingPath}
+              disabled={busy || hasRunningJob}
+              onValueChange={setSelectedWorktreePath}
+            >
+              <SelectTrigger id={`${formId}-worktree-path`} aria-label="选择 Worktree">
+                <SelectValue placeholder="选择 Worktree" />
+              </SelectTrigger>
+              <SelectContent>
+                {linkedWorktrees.map((entry) => (
+                  <SelectItem key={entry.path} value={entry.path}>
+                    {entry.branch ?? directoryName(entry.path)} · {entry.path}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
       )}
       <FieldSet className="min-w-0">
         <FieldLegend variant="label">Bot</FieldLegend>

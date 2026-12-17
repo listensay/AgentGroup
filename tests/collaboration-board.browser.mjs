@@ -10,7 +10,7 @@ function mockDesktop({ status = "running", extraTasks = false, canResume = false
   };
   const tasks = [
     { id: 1, taskKey: "T1", title: "提交并推送代码，发布 v0.2.8 标签并核验远端", agentId: "git", dependsOn: [], status: "completed", resultMessageId: "result", resultSummary: "已推送" },
-    { id: 2, taskKey: "T2", title: "跟进 v0.2.8 构建，核验安装包和更新签名，发布 GitHub 正式版", agentId: "build", dependsOn: ["T1"], status },
+    { id: 2, taskKey: "T2", title: "跟进 v0.2.8 构建，核验安装包和更新签名，发布 GitHub 正式版", description: "核验各平台安装包、更新签名和下载链接。\n确认版本信息后发布正式版。", agentId: "build", dependsOn: ["T1"], status },
   ];
   if (extraTasks) {
     agents.qa = { name: "测试与验收", role: "测试", cli: "codex" };
@@ -143,7 +143,8 @@ test("协作进度使用图标操作，阶段卡片定位回复和执行任务�
     assert.equal(icon.y + icon.height / 2, progress.y + progress.height / 2);
   }
   const list = board.getByRole("list");
-  assert.doesNotMatch(await list.innerText(), /详情|定位消息/);
+  assert.equal(await list.getByRole("button", { name: "详情", exact: true }).count(), 2);
+  assert.doesNotMatch(await list.innerText(), /定位消息/);
   assert.ok(await list.evaluate((element) => element.scrollHeight === element.clientHeight));
   const background = (badge) => getComputedStyle(badge).backgroundColor;
   const task = board.getByRole("article", { name: /任务 T1/ });
@@ -151,6 +152,49 @@ test("协作进度使用图标操作，阶段卡片定位回复和执行任务�
   const firstColor = await task.getByText("T1", { exact: true }).evaluate(background);
   assert.notEqual(firstColor, await dependent.getByText("T2", { exact: true }).evaluate(background));
   assert.equal(firstColor, await dependent.getByText("T1", { exact: true }).evaluate(background));
+  const details = task.getByRole("button", { name: "详情", exact: true });
+  for (const width of [1440, 1024, 768]) {
+    await page.setViewportSize({ width, height: 840 });
+    for (const [card, ownerName] of [[task, "Git助手"], [dependent, "构建与发布（DevOps）"]]) {
+      const action = card.getByRole("button", { name: "详情", exact: true });
+      const owner = card.getByText(ownerName, { exact: true });
+      assert.equal(await action.evaluate((button) => getComputedStyle(button).fontSize), await owner.evaluate((element) => getComputedStyle(element).fontSize));
+      const detailsBounds = await action.boundingBox();
+      const ownerBounds = await owner.boundingBox();
+      assert.ok(await action.evaluate((button) => {
+        const row = button.parentElement;
+        const bounds = row.getBoundingClientRect();
+        const rightPadding = parseFloat(getComputedStyle(row).paddingRight);
+        return getComputedStyle(row).justifyContent === "space-between"
+          && Math.abs(button.getBoundingClientRect().right - bounds.right + rightPadding) < 1;
+      }));
+      assert.ok(detailsBounds.x > ownerBounds.x + ownerBounds.width);
+      assert.ok(Math.abs(detailsBounds.y + detailsBounds.height / 2 - ownerBounds.y - ownerBounds.height / 2) < 1);
+      if (card === dependent) {
+        const dependencyBounds = await card.getByText("T1", { exact: true }).boundingBox();
+        assert.ok(detailsBounds.x > dependencyBounds.x + dependencyBounds.width);
+        assert.ok(Math.abs(detailsBounds.y + detailsBounds.height / 2 - dependencyBounds.y - dependencyBounds.height / 2) < 1);
+      }
+      assert.ok(await card.evaluate((element) => element.scrollWidth <= element.clientWidth));
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 840 });
+  await details.click();
+  const resultDialog = page.getByRole("dialog", { name: "阶段 1 · T1 详情" });
+  await resultDialog.getByText("执行结果", { exact: true }).waitFor();
+  await resultDialog.getByText("已推送", { exact: true }).waitFor();
+  assert.equal(await page.locator("[data-highlighted]").count(), 0);
+  await resultDialog.press("Escape");
+  await resultDialog.waitFor({ state: "hidden" });
+  assert.ok(await details.evaluate((button) => button === document.activeElement));
+  await dependent.getByRole("button", { name: "详情", exact: true }).click();
+  const taskDialog = page.getByRole("dialog", { name: "阶段 2 · T2 详情" });
+  await taskDialog.getByText("任务说明", { exact: true }).waitFor();
+  await taskDialog.getByText("核验各平台安装包、更新签名和下载链接。", { exact: false }).waitFor();
+  await taskDialog.getByText("依赖任务", { exact: true }).waitFor();
+  await taskDialog.getByText("提交并推送代码，发布 v0.2.8 标签并核验远端", { exact: true }).waitFor();
+  await taskDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await taskDialog.waitFor({ state: "hidden" });
   await locate.click();
   await page.locator('[data-message-id="request"][data-highlighted]').waitFor();
   await board.getByRole("article", { name: /任务 T1/ }).click();
@@ -199,4 +243,10 @@ test("阶段标注在任务卡内，默认显示两张，滚动列表查看后�
   await page.waitForFunction((element) => element.scrollTop + element.clientHeight === element.scrollHeight, await list.elementHandle());
   assert.deepEqual(await visibleCards(), ["hidden", "hidden", "full", "full"]);
   assert.equal(await outerScrollTop(), before);
+  const waitingTask = cards.last();
+  await waitingTask.getByRole("button", { name: "详情", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "阶段 3 · T4 详情" });
+  await dialog.getByText("等待依赖", { exact: true }).waitFor();
+  await page.locator('[data-slot="dialog-overlay"]').click({ position: { x: 8, y: 8 } });
+  await dialog.waitFor({ state: "hidden" });
 });

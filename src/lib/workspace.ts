@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { CliTool } from "./cli";
 import type { GitChangeScope, GitFileDiff, ProjectGitOverview } from "./git-changes";
 import type {
+  AccessMode,
   AgentCatalog,
   AgentProfile,
   Collaboration,
@@ -15,9 +16,11 @@ import type {
   MessageSearchHit,
   Project,
   ProjectFileEntry,
+  ProjectWorktreesReport,
   ReplyActivity,
   ReplyProgress,
   StagedAttachment,
+  WorktreeConfig,
 } from "./chat";
 
 interface Workspace {
@@ -36,10 +39,10 @@ export type Change =
   | { type: "saveProject"; id?: string; name: string; path: string }
   | { type: "deleteProject" | "deleteGroup" | "deleteAgent" | "selectGroup" | "pinGroup"; id: string }
   | { type: "collapseProject"; id: string; collapsed: boolean }
-  | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[] }
+  | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[]; worktree?: WorktreeConfig }
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
-  | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
+  | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null; accessMode?: AccessMode }
   | { type: JobAction | "dismissJob"; id: number }
   | { type: "cancelCollaboration"; id: number };
 
@@ -81,8 +84,22 @@ export function readMessageAttachmentUrl(attachment: Pick<MessageAttachment, "id
   return request;
 }
 
-export function searchProjectFiles(projectId: string, query: string, limit = 30): Promise<ProjectFileEntry[]> {
-  return invoke<ProjectFileEntry[]>("search_project_files", { projectId, query, limit });
+export function searchProjectFiles(
+  projectId: string,
+  query: string,
+  limit = 30,
+  groupId?: string,
+): Promise<ProjectFileEntry[]> {
+  return invoke<ProjectFileEntry[]>("search_project_files", {
+    projectId,
+    query,
+    limit,
+    groupId: groupId ?? null,
+  });
+}
+
+export function listProjectWorktrees(projectId: string): Promise<ProjectWorktreesReport> {
+  return invoke<ProjectWorktreesReport>("list_project_worktrees", { projectId });
 }
 
 export function searchWorkspaceMessages(

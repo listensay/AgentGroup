@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Menu, MessagesSquare, X } from "lucide-react";
+import { GitBranch, Menu, MessagesSquare, X } from "lucide-react";
 
 import { Conversation } from "@/components/chat/conversation";
 import { AddGroupMembersForm, DeleteDialog, FormDialog, GroupForm, ProjectForm, useDialogState, type GroupFields, type ProjectFields } from "@/components/chat/dialogs";
@@ -10,10 +10,11 @@ import { Sidebar, type Page } from "@/components/chat/sidebar";
 import { PageHeader } from "@/components/page-header";
 import { Spinner } from "@/components/ui/spinner";
 import { SettingsPage } from "@/components/settings-page";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { formatFileRef, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
+import { formatFileRef, groupWorktreeLabel, type AccessMode, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
 import { CliTools } from "@/lib/cli";
 import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
@@ -278,7 +279,7 @@ function App() {
     });
   }
 
-  async function sendGroupMessage(groupId: string): Promise<boolean> {
+  async function sendGroupMessage(groupId: string, accessMode?: AccessMode): Promise<boolean> {
     const images = pendingImagesRef.current[groupId] ?? [];
     const quote = replyQuotes[groupId] ?? null;
     const staged: StagedAttachment[] = [];
@@ -300,6 +301,7 @@ function App() {
       text: draft,
       attachments: staged.length ? staged : undefined,
       quoteId: quote?.id ?? null,
+      accessMode,
     });
     if (ok) {
       clearGroupExtras([groupId]);
@@ -503,7 +505,14 @@ function App() {
               ? "chat-conversation grid min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-background text-sm text-foreground data-[chat=true]:grid-cols-[minmax(0,1fr)_clamp(268px,23vw,344px)] max-sm:data-[chat=true]:grid-cols-1"
               : "hidden"}
           >
-            <PageHeader compact title={group?.name ?? "项目"} navigation={page === "chat" ? navigation : undefined} />
+            <PageHeader compact title={group?.name ?? "项目"} navigation={page === "chat" ? navigation : undefined}>
+              {group?.worktreePath && (
+                <Badge variant="secondary" title={group.worktreePath} className="max-w-56">
+                  <GitBranch aria-hidden="true" />
+                  <span className="truncate">{groupWorktreeLabel(group)}</span>
+                </Badge>
+              )}
+            </PageHeader>
             {group ? (
               <>
                 <Conversation
@@ -524,7 +533,7 @@ function App() {
                   onClearQuote={() => clearQuote(group.id)}
                   onQuote={(message) => quoteMessage(group.id, message)}
                   onLocateMessage={(id) => locateConversationTarget({ kind: "message", id })}
-                  onSend={() => sendGroupMessage(group.id)}
+                  onSend={(accessMode) => sendGroupMessage(group.id, accessMode)}
                   onMention={mention}
                   replyProgress={replyProgress}
                   onRetry={(id, type = "retryJob") => change({ type, id })}
@@ -589,7 +598,7 @@ function App() {
       {dialog?.type === "group-form" && (
         <FormDialog key={dialog.id ?? "new-group"} open={dialog.open} title={targetGroup ? "编辑群组" : "新建群组"}
           onDismiss={() => closeDialog("group-form")} onCloseAutoFocus={restoreDialogFocus}>
-          <GroupForm group={targetGroup} agents={agents} roles={workspace.roles} onSave={(fields) => saveGroup(fields, dialog.projectId, dialog.id)}
+          <GroupForm group={targetGroup} projectId={dialog.projectId} agents={agents} roles={workspace.roles} onSave={(fields) => saveGroup(fields, dialog.projectId, dialog.id)}
             onOpenMembers={() => { dialogOpener.current = null; navigate("members"); }} />
         </FormDialog>
       )}

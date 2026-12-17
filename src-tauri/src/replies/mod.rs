@@ -1,3 +1,4 @@
+mod context;
 mod executor;
 mod parser;
 mod progress;
@@ -22,6 +23,7 @@ use crate::{
     terminal::Terminals,
 };
 
+pub(crate) use context::{recover_context_summaries, run_context_summaries};
 pub(crate) use executor::generate_group_name;
 pub(crate) use parser::mention_assignments;
 pub(crate) use queue::{ReplyQueue, stop_blocked_jobs};
@@ -43,6 +45,41 @@ pub(super) struct Job {
     pub(super) dispatcher_id: Option<String>,
     pub(super) collaboration_id: Option<i64>,
     pub(super) collaboration_task_id: Option<i64>,
+    pub(super) access_mode: crate::cli::AccessMode,
+    pub(super) group_session_resume: bool,
+    pub(super) is_context_summary: bool,
+}
+
+impl Job {
+    pub(super) fn clone_for_fresh_retry(&self) -> Self {
+        Self {
+            id: self.id,
+            group_id: self.group_id.clone(),
+            agent_id: self.agent_id.clone(),
+            request_id: self.request_id.clone(),
+            path: self.path.clone(),
+            agent: Agent {
+                name: self.agent.name.clone(),
+                avatar: self.agent.avatar,
+                role: self.agent.role.clone(),
+                cli: self.agent.cli.clone(),
+                model: self.agent.model.clone(),
+                default_model: self.agent.default_model.clone(),
+            },
+            members: self.members.clone(),
+            prompt: self.prompt.clone(),
+            attachments: self.attachments.clone(),
+            session_id: None,
+            resume_input: None,
+            resume_required: false,
+            dispatcher_id: self.dispatcher_id.clone(),
+            collaboration_id: self.collaboration_id,
+            collaboration_task_id: self.collaboration_task_id,
+            access_mode: self.access_mode,
+            group_session_resume: false,
+            is_context_summary: self.is_context_summary,
+        }
+    }
 }
 
 pub(super) struct ExecutionOutput {
@@ -55,19 +92,32 @@ pub(crate) async fn run(app: AppHandle) {
     let db = app.state::<Database>();
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
+    let mut pending_release: Vec<Arc<Job>> = Vec::new();
     loop {
-        if let Ok(jobs) = db.transaction(|tx| {
+        if !pending_release.is_empty() {
+            let terminals = app.state::<Terminals>();
+            pending_release.retain(|job| !terminals.stop_session(job.id));
+        }
+        if let Ok(mut jobs) = db.transaction(|tx| {
             let mut query = tx.prepare("SELECT id FROM reply_jobs")?;
             Ok(query
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<HashSet<i64>, _>>()?)
         }) {
+            for job in active.values().chain(pending_release.iter()) {
+                jobs.insert(job.id);
+            }
             app.state::<Terminals>().prune(&jobs);
         }
         match db.transaction(|tx| {
             // Read the next future deadline first so it cannot pass between claiming and sleeping.
             let delay = retry::next_delay(tx)?;
-            let job = queue::claim_with_data_dir(tx, Some(db.data_dir()), &active)?;
+            let job = queue::claim_with_pending(
+                tx,
+                Some(db.data_dir()),
+                &active,
+                &pending_release,
+            )?;
             Ok((job, delay))
         }) {
             Ok((Some(job), _)) => {
@@ -77,14 +127,30 @@ pub(crate) async fn run(app: AppHandle) {
                 active.insert(task.id(), job);
                 let _ = app.emit("workspace-changed", ());
             }
-            Ok((None, delay)) => tokio::select! {
-                _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => (),
+            Ok((None, delay)) => {
+                let wait_delay = if !pending_release.is_empty() {
+                    Some(
+                        delay
+                            .map(|value| value.min(Duration::from_millis(200)))
+                            .unwrap_or_else(|| Duration::from_millis(200)),
+                    )
+                } else {
+                    delay
+                };
+                tokio::select! {
+                _ = tokio::time::sleep(wait_delay.unwrap_or_default()), if wait_delay.is_some() => (),
                 changed = changes.changed() => {
                     if changed.is_err() { break; }
                 }
                 Some(finished) = tasks.join_next_with_id(), if !tasks.is_empty() => {
                     match finished {
-                        Ok((id, ())) => { active.remove(&id); }
+                        Ok((id, ())) => {
+                            if let Some(job) = active.remove(&id)
+                                && !app.state::<Terminals>().stop_session(job.id)
+                            {
+                                pending_release.push(job);
+                            }
+                        }
                         Err(error) => {
                             if let Some(job) = active.remove(&error.id()) {
                                 if let Err(error) = db.transaction(|tx| {
@@ -93,12 +159,16 @@ pub(crate) async fn run(app: AppHandle) {
                                 }) {
                                     eprintln!("保存中断状态失败：{error}");
                                 }
+                                if !app.state::<Terminals>().stop_session(job.id) {
+                                    pending_release.push(job);
+                                }
                                 let _ = app.emit("workspace-changed", ());
                             }
                         }
                     }
                 }
-            },
+                }
+            }
             Err(error) => {
                 eprintln!("读取回复队列失败：{error}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2414,5 +2484,315 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn queue_enforces_path_overlap_read_concurrency_write_priority_and_worktree_isolation() -> DbResult<()> {
+        use std::sync::Arc;
+        use crate::{cli::AccessMode, database};
+
+        let root = tempfile::tempdir()?;
+        let main_project = root.path().join("project");
+        let sub_dir = main_project.join("packages/web");
+        let worktree_a = root.path().join("wt-a");
+        let worktree_b = root.path().join("wt-b");
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(&worktree_a)?;
+        std::fs::create_dir_all(&worktree_b)?;
+
+        let db = Database::open(root.path())?;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO projects(id,name,path) VALUES ('p-main','主项目',?),('p-sub','子目录项目',?)",
+                (main_project.to_string_lossy(), sub_dir.to_string_lossy()),
+            )?;
+            tx.execute_batch(
+                "INSERT INTO chat_groups(id,project_id,name) VALUES
+                     ('g-read-1','p-main','只读群1'),
+                     ('g-read-2','p-sub','子目录只读群'),
+                     ('g-write','p-main','写入群'),
+                     ('g-read-3','p-main','后到只读群'),
+                     ('g-agy','p-main','Agy群');
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES
+                     ('g-read-1','programmer',0),
+                     ('g-read-2','programmer',0),
+                     ('g-write','programmer',0),
+                     ('g-read-3','programmer',0),
+                     ('g-agy','tester',0);
+                 UPDATE agents SET cli='codex' WHERE id='programmer';
+                 UPDATE agents SET cli='agy' WHERE id='tester';",
+            )?;
+            tx.execute(
+                "INSERT INTO chat_groups(id,project_id,name,worktree_path,worktree_branch) VALUES
+                     ('g-wt-a','p-main','WT A',?,'feat/a'),
+                     ('g-wt-b','p-main','WT B',?,'feat/b')",
+                (worktree_a.to_string_lossy(), worktree_b.to_string_lossy()),
+            )?;
+            tx.execute_batch(
+                "INSERT INTO group_members(group_id,agent_id,position) VALUES
+                     ('g-wt-a','programmer',0),
+                     ('g-wt-b','programmer',0);",
+            )?;
+
+            // 1. Overlapping parent/child directories allow ReadOnly + ReadOnly concurrently.
+            database::send_message_with_access_mode(
+                tx, None, "g-read-1", "@程序 分析代码架构", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            database::send_message_with_access_mode(
+                tx, None, "g-read-2", "@程序 查看子目录实现", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            let read1 = Arc::new(claim(tx, &HashMap::new())?.unwrap());
+            assert_eq!(read1.group_id, "g-read-1");
+            assert_eq!(read1.access_mode, AccessMode::ReadOnly);
+
+            // Same group must stay strictly sequential even for another ReadOnly message.
+            database::send_message_with_access_mode(
+                tx, None, "g-read-1", "@程序 再看一次模块列表", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            let read2 = Arc::new(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
+                    .unwrap(),
+            );
+            assert_eq!(read2.group_id, "g-read-2");
+            assert_eq!(read2.access_mode, AccessMode::ReadOnly);
+            // Only g-read-1's second job is left now, and g-read-1 is still held -> None.
+            assert!(
+                super::queue::claim_with_pending(
+                    tx,
+                    None,
+                    &HashMap::new(),
+                    &[read1.clone(), read2.clone()],
+                )?
+                .is_none()
+            );
+
+            // 2. Write waiting on overlapping path blocks later ReadOnly (anti-starvation).
+            database::send_message_with_access_mode(
+                tx, None, "g-write", "@程序 修改登录逻辑", &[], None, Some(AccessMode::Write),
+            )?;
+            database::send_message_with_access_mode(
+                tx, None, "g-read-3", "@程序 评审登录逻辑", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            assert!(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
+                    .is_none()
+            );
+
+            // 3. Agy CLI forces Write even if requested ReadOnly -> blocked against active ReadOnly.
+            database::send_message_with_access_mode(
+                tx, None, "g-agy", "@测试 只读查看代码", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            assert!(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
+                    .is_none()
+            );
+
+            // 4. Separate non-overlapping Worktrees allow concurrent Write jobs even while main project is busy.
+            database::send_message_with_access_mode(
+                tx, None, "g-wt-a", "@程序 修改分支A代码", &[], None, Some(AccessMode::Write),
+            )?;
+            database::send_message_with_access_mode(
+                tx, None, "g-wt-b", "@程序 修改分支B代码", &[], None, Some(AccessMode::Write),
+            )?;
+            let wt_job_a = Arc::new(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
+                    .unwrap(),
+            );
+            assert_eq!(wt_job_a.group_id, "g-wt-a");
+            assert_eq!(wt_job_a.access_mode, AccessMode::Write);
+            let wt_job_b = super::queue::claim_with_pending(
+                tx,
+                None,
+                &HashMap::new(),
+                &[read1.clone(), wt_job_a.clone()],
+            )?
+            .unwrap();
+            assert_eq!(wt_job_b.group_id, "g-wt-b");
+            assert_eq!(wt_job_b.access_mode, AccessMode::Write);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_worktree_fails_job_without_falling_back_to_main_project() -> DbResult<()> {
+        use crate::database;
+
+        let root = tempfile::tempdir()?;
+        let main_project = root.path().join("project");
+        std::fs::create_dir_all(&main_project)?;
+        let missing_wt = root.path().join("deleted-worktree");
+
+        let db = Database::open(root.path())?;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO projects(id,name,path) VALUES ('p1','主项目',?)",
+                [main_project.to_string_lossy()],
+            )?;
+            tx.execute(
+                "INSERT INTO chat_groups(id,project_id,name,worktree_path,worktree_branch) VALUES ('g-bad','p1','失效WT群',?,'feat/gone')",
+                [missing_wt.to_string_lossy()],
+            )?;
+            tx.execute(
+                "INSERT INTO group_members(group_id,agent_id,position) VALUES ('g-bad','programmer',0)",
+                [],
+            )?;
+            database::send_message(tx, "g-bad", "@程序 修改页面")?;
+            assert!(claim(tx, &HashMap::new())?.is_none());
+            let (status, error): (String, Option<String>) = tx.query_row(
+                "SELECT status, error FROM reply_jobs WHERE group_id='g-bad'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(status, "failed");
+            assert!(error.unwrap_or_default().contains("Worktree"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn layered_prompt_deduplicates_summary_coverage_and_falls_back_cleanly() -> DbResult<()> {
+        use crate::database;
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO projects(id,name,path) VALUES ('p1','项目',?)",
+                [root.path().to_string_lossy()],
+            )?;
+            tx.execute(
+                "INSERT INTO chat_groups(id,project_id,name) VALUES ('g1','p1','长会话群')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO group_members(group_id,agent_id,position) VALUES ('g1','programmer',0)",
+                [],
+            )?;
+            for idx in 1..=8 {
+                tx.execute(
+                    "INSERT INTO messages(id,group_id,text) VALUES (?,?,?)",
+                    params![format!("m{idx}"), "g1", format!("历史消息第{idx}条")],
+                )?;
+            }
+            let m5_rowid: i64 = tx.query_row(
+                "SELECT rowid FROM messages WHERE id='m5'",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO group_context_summaries(group_id,summary,covered_until_rowid,covered_message_count,last_attempted_rowid,status)
+                 VALUES ('g1','- 已确定前五条背景结论',?,5,?,'idle')",
+                params![m5_rowid, m5_rowid],
+            )?;
+            database::send_message(tx, "g1", "@程序 继续排查")?;
+            let job = claim(tx, &HashMap::new())?.unwrap();
+            assert!(job.prompt.contains("历史对话摘要："));
+            assert!(job.prompt.contains("已确定前五条背景结论"));
+            assert!(!job.prompt.contains("历史消息第5条"));
+            assert!(job.prompt.contains("历史消息第6条"));
+            assert!(job.prompt.contains("历史消息第8条"));
+
+            // Now verify graceful fallback when summary failed and is empty.
+            tx.execute("DELETE FROM reply_jobs", [])?;
+            tx.execute(
+                "UPDATE group_context_summaries SET summary='', covered_until_rowid=0, status='failed', error='超时' WHERE group_id='g1'",
+                [],
+            )?;
+            database::send_message(tx, "g1", "@程序 再次排查")?;
+            let fallback = claim(tx, &HashMap::new())?.unwrap();
+            assert!(!fallback.prompt.contains("历史对话摘要："));
+            assert!(fallback.prompt.contains("历史消息第8条"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn cross_turn_group_session_resumes_and_enforces_cli_access_mode_flags() -> DbResult<()> {
+        use crate::{cli::AccessMode, database, reply_control, workbench::Workbench};
+        use tokio::process::Command;
+
+        let root = tempfile::tempdir()?;
+        let db = Database::open(root.path())?;
+        let first = db.transaction(|tx| {
+            setup_collab_group(tx, root.path())?;
+            tx.execute("UPDATE agents SET cli='claude' WHERE id='programmer'", [])?;
+            database::send_message_with_access_mode(
+                tx, None, "group", "@程序 分析项目结构", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(first.access_mode, AccessMode::ReadOnly);
+        assert!(!first.group_session_resume);
+        let bench = Workbench::open(root.path().join("claude"), "claude")?;
+        let control = tempfile::tempdir()?;
+        let mut session = ReplySession::open(&first, &bench, control.path())?;
+        let mut cmd = Command::new("claude");
+        session.configure(&mut cmd, false, None, &[])?;
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["--permission-mode", "dontAsk"]));
+        assert!(args.contains(&"--disallowed-tools"));
+        assert!(!args.contains(&"--dangerously-skip-permissions"));
+
+        reply_control::bind_session(control.path(), "grp-sess-1")?;
+        session.persist_on_exit(&db)?;
+
+        let second = db.transaction(|tx| {
+            let reply = Reply::parse("分析完成".into(), &first.agent_id, &first.members)?;
+            save_reply(&reply, tx, &first, None, None)?;
+            database::send_message_with_access_mode(
+                tx, None, "group", "@程序 修改首页样式", &[], None, Some(AccessMode::Write),
+            )?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(second.access_mode, AccessMode::Write);
+        assert!(second.group_session_resume);
+        assert_eq!(second.session_id.as_deref(), Some("claude:grp-sess-1"));
+        assert!(second.resume_input.as_deref().unwrap().contains("修改首页样式"));
+        assert!(!second.resume_input.as_deref().unwrap().contains("群组："));
+
+        let control2 = tempfile::tempdir()?;
+        let session2 = ReplySession::open(&second, &bench, control2.path())?;
+        let mut cmd2 = Command::new("claude");
+        session2.configure(&mut cmd2, false, None, &[])?;
+        let args2: Vec<_> = cmd2
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args2.contains(&"--dangerously-skip-permissions"));
+        assert!(args2.windows(2).any(|pair| pair == ["--resume", "grp-sess-1"]));
+        assert_eq!(args2.last().copied(), second.resume_input.as_deref());
+
+        // Verify Codex ReadOnly uses OS-level read-only sandbox flags.
+        let codex_job = db.transaction(|tx| {
+            tx.execute("DELETE FROM reply_jobs", [])?;
+            tx.execute("UPDATE agents SET cli='codex' WHERE id='programmer'", [])?;
+            database::send_message_with_access_mode(
+                tx, None, "group", "@程序 只读评审代码", &[], None, Some(AccessMode::ReadOnly),
+            )?;
+            Ok(claim(tx, &HashMap::new())?.unwrap())
+        })?;
+        assert_eq!(codex_job.access_mode, AccessMode::ReadOnly);
+        let codex_bench = Workbench::open(root.path().join("codex"), "codex")?;
+        let codex_ctrl = tempfile::tempdir()?;
+        let codex_session = ReplySession::open(&codex_job, &codex_bench, codex_ctrl.path())?;
+        let mut codex_cmd = Command::new("codex");
+        codex_session.configure(&mut codex_cmd, true, None, &[])?;
+        let codex_args: Vec<_> = codex_cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(codex_args.windows(2).any(|pair| pair == ["--sandbox", "read-only"]));
+        assert!(codex_args.windows(2).any(|pair| pair == ["--ask-for-approval", "never"]));
+        assert!(!codex_args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
+        Ok(())
     }
 }

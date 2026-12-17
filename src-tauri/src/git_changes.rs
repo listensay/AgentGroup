@@ -7,12 +7,11 @@ use std::{
     sync::Mutex,
 };
 
-use rusqlite::OptionalExtension;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::State;
 
-use crate::database::Database;
+use crate::{database::Database, worktrees};
 
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_DIFF_LINES: usize = 2_000;
@@ -934,19 +933,14 @@ fn build_file_diff(
     })
 }
 
-fn lookup_project_path(db: &Database, project_id: &str) -> Result<PathBuf, String> {
-    let path = db
-        .transaction(|tx| {
-            Ok(tx
-                .query_row(
-                    "SELECT path FROM projects WHERE id=?",
-                    [project_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?)
-        })?
-        .ok_or_else(|| "项目不存在".to_owned())?;
-    Ok(PathBuf::from(path))
+fn lookup_execution_path(
+    db: &Database,
+    project_id: &str,
+    group_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    db.transaction(|tx| {
+        worktrees::resolve_project_or_group_dir(tx, project_id, group_id).map_err(Into::into)
+    })
 }
 
 #[tauri::command]
@@ -956,7 +950,7 @@ pub(crate) async fn get_project_git_changes(
     project_id: String,
     group_id: Option<String>,
 ) -> Result<ProjectGitOverview, String> {
-    let project_path = lookup_project_path(&db, &project_id)?;
+    let project_path = lookup_execution_path(&db, &project_id, group_id.as_deref())?;
     let round = group_id
         .as_deref()
         .and_then(|gid| detect_repo_root(&project_path).and_then(|root| tracker.snapshot_for(gid, &root)));
@@ -974,7 +968,7 @@ pub(crate) async fn get_project_git_diff(
     group_id: Option<String>,
     scope: Option<String>,
 ) -> Result<GitFileDiff, String> {
-    let project_path = lookup_project_path(&db, &project_id)?;
+    let project_path = lookup_execution_path(&db, &project_id, group_id.as_deref())?;
     let round = group_id
         .as_deref()
         .and_then(|gid| detect_repo_root(&project_path).and_then(|root| tracker.snapshot_for(gid, &root)));

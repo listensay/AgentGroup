@@ -53,7 +53,7 @@ pub(super) fn retry_or_stop(tx: &Transaction<'_>, job: &Job, error: &str) -> DbR
         String,
         String,
     ) = tx.query_row(
-        "SELECT j.retry_count,j.session_id,j.session_dir,a.cli,p.path
+        "SELECT j.retry_count,j.session_id,j.session_dir,a.cli,coalesce(g.worktree_path,p.path)
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
              JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
              WHERE j.id=? AND j.status='running'",
@@ -161,6 +161,18 @@ pub(crate) fn requeue(tx: &Transaction<'_>, id: i64, restart: bool) -> DbResult<
     )?;
     if changed == 0 {
         return Err("任务状态已更新".into());
+    }
+    if restart {
+        tx.execute(
+            "DELETE FROM group_cli_sessions
+             WHERE (group_id, agent_id, cli) IN (
+                 SELECT j.group_id, j.agent_id, a.cli
+                 FROM reply_jobs j
+                 JOIN agents a ON a.id = j.agent_id
+                 WHERE j.id = ?
+             )",
+            [id],
+        )?;
     }
     collaboration::on_retry_job(tx, id)?;
     Ok(())

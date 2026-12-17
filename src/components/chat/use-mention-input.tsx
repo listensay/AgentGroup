@@ -47,7 +47,7 @@ function splitFilePath(path: string) {
 }
 
 export function useMentionInput({
-  members, agents, draft, onDraft, composerRef, busy, isTopic, project, onPaste, onEscape,
+  members, agents, draft, onDraft, composerRef, busy, isTopic, project, groupId, onPaste, onEscape,
 }: {
   members: AgentId[];
   agents: AgentCatalog;
@@ -57,6 +57,7 @@ export function useMentionInput({
   busy: boolean;
   isTopic?: boolean;
   project?: Project;
+  groupId?: string;
   onPaste?: ClipboardEventHandler<HTMLTextAreaElement>;
   onEscape?: () => void;
 }) {
@@ -113,7 +114,7 @@ export function useMentionInput({
     }
     let cancelled = false;
     setFileLoading(true);
-    void searchProjectFiles(project.id, fileRef.query, 30)
+    void searchProjectFiles(project.id, fileRef.query, 30, groupId)
       .then((results) => {
         if (!cancelled) {
           setFileMatches(results);
@@ -127,7 +128,7 @@ export function useMentionInput({
         }
       });
     return () => { cancelled = true; };
-  }, [fileOpen, project, fileRef?.query]);
+  }, [fileOpen, project, groupId, fileRef?.query]);
 
   useLayoutEffect(() => {
     const field = composerRef.current;

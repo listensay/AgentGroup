@@ -41,7 +41,11 @@ impl<'a> ReplySession<'a> {
                     Rollout::resume(&bench.config_dir, &job.path, id)?.ok_or("原会话记录不可用")?,
                 );
             } else {
-                rollout = Some(Rollout::new(&bench.config_dir, &job.path)?);
+                rollout = Some(Rollout::new_for_prompt(
+                    &bench.config_dir,
+                    &job.path,
+                    Some(&job.prompt),
+                )?);
             }
         } else if let Some(id) = resume_id {
             reply_control::bind_session(control, id)?;
@@ -90,6 +94,7 @@ impl<'a> ReplySession<'a> {
             self.control,
             extra_dirs,
             self.resume_id.is_some() && self.job.resume_input.is_some(),
+            self.job.access_mode,
         )?;
         if let Some(model) = model {
             command.arg("--model").arg(model);
@@ -122,11 +127,29 @@ impl<'a> ReplySession<'a> {
         };
         if let Some(id) = id {
             let stored = session_key(&self.job.agent.cli, &id);
+            let working_dir = self.job.path.to_string_lossy().into_owned();
             db.transaction(|tx| {
                 tx.execute(
                     "UPDATE reply_jobs SET session_id=?, session_dir=?, session_message_id=? WHERE id=?",
-                    (stored, self.job.path.to_string_lossy(), &self.job.request_id, self.job.id),
+                    (&stored, &working_dir, &self.job.request_id, self.job.id),
                 )?;
+                if self.job.id > 0 && self.job.collaboration_task_id.is_none() {
+                    tx.execute(
+                        "INSERT INTO group_cli_sessions(group_id, agent_id, cli, session_id, working_dir, updated_at)
+                         VALUES (?, ?, ?, ?, ?, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                         ON CONFLICT(group_id, agent_id, cli) DO UPDATE SET
+                             session_id=excluded.session_id,
+                             working_dir=excluded.working_dir,
+                             updated_at=excluded.updated_at",
+                        (
+                            &self.job.group_id,
+                            &self.job.agent_id,
+                            &self.job.agent.cli,
+                            &stored,
+                            &working_dir,
+                        ),
+                    )?;
+                }
                 Ok(())
             })?;
             self.saved = true;

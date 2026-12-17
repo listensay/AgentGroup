@@ -4,20 +4,22 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use tauri::{AppHandle, Manager};
 use tokio::{sync::watch, task::Id};
 
 use super::{
-    Job, retry,
+    Job, context, retry,
     prompt::{
         StandardPromptInput, append_collaboration_prompt, append_standard_prompt,
         build_base_prompt, load_members_and_targets, load_quote_and_attachments,
     },
 };
 use crate::{
+    cli::{self, AccessMode},
     collaboration,
     database::{Agent, Database, DbResult},
+    worktrees,
 };
 
 pub(crate) struct ReplyQueue(watch::Sender<()>);
@@ -79,11 +81,18 @@ pub(super) fn running(tx: &Transaction<'_>, id: i64) -> DbResult<bool> {
     )?)
 }
 
-pub(super) async fn cancelled(app: &AppHandle, id: i64) {
+pub(super) fn running_job(tx: &Transaction<'_>, job: &Job) -> DbResult<bool> {
+    if job.is_context_summary {
+        return context::is_running(tx, &job.group_id);
+    }
+    running(tx, job.id)
+}
+
+pub(super) async fn cancelled(app: &AppHandle, job: &Job) {
     let db = app.state::<Database>();
     let mut changes = app.state::<ReplyQueue>().subscribe();
     loop {
-        if matches!(db.transaction(|tx| running(tx, id)), Ok(false))
+        if matches!(db.transaction(|tx| running_job(tx, job)), Ok(false))
             || changes.changed().await.is_err()
         {
             return;
@@ -91,38 +100,118 @@ pub(super) async fn cancelled(app: &AppHandle, id: i64) {
     }
 }
 
+fn fail_queued_job(tx: &Transaction<'_>, id: i64, error: &str) -> DbResult<()> {
+    tx.execute(
+        "UPDATE reply_jobs SET status='failed', error=?, pause_reason=NULL, retry_at=NULL WHERE id=?",
+        (error, id),
+    )?;
+    if let Some((collaboration_id, task_id)) = collaboration::job_collaboration_links(tx, id)? {
+        collaboration::fail_job(tx, collaboration_id, task_id, error)?;
+    }
+    retry::block_dependents(tx, id)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn claim(
     tx: &Transaction<'_>,
     active: &HashMap<Id, Arc<Job>>,
 ) -> DbResult<Option<Job>> {
-    claim_with_data_dir(tx, None, active)
+    claim_with_pending(tx, None, active, &[])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn claim_with_data_dir(
     tx: &Transaction<'_>,
     data_dir: Option<&Path>,
     active: &HashMap<Id, Arc<Job>>,
 ) -> DbResult<Option<Job>> {
+    claim_with_pending(tx, data_dir, active, &[])
+}
+
+pub(super) fn claim_with_pending(
+    tx: &Transaction<'_>,
+    data_dir: Option<&Path>,
+    active: &HashMap<Id, Arc<Job>>,
+    pending_release: &[Arc<Job>],
+) -> DbResult<Option<Job>> {
     stop_blocked_jobs(tx)?;
-    let mut candidates = tx.prepare(
-        "SELECT j.id, j.group_id, p.path FROM reply_jobs j
-         JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
-         JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
-         WHERE j.status='queued' AND (j.retry_at IS NULL OR j.retry_at<=CAST(unixepoch('subsec')*1000 AS INTEGER))
-         ORDER BY request.rowid,j.id",
-    )?;
-    let mut rows = candidates.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let group_id: String = row.get(1)?;
-        let mut path = PathBuf::from(row.get::<_, String>(2)?);
-        if path.is_absolute() {
-            path = path.canonicalize().unwrap_or(path);
+    let candidates: Vec<(i64, String, String, Option<String>, String, String)> = {
+        let mut query = tx.prepare(
+            "SELECT j.id, j.group_id, p.path, g.worktree_path, j.access_mode, a.cli
+             FROM reply_jobs j
+             JOIN agents a ON a.id=j.agent_id
+             JOIN chat_groups g ON g.id=j.group_id
+             JOIN projects p ON p.id=g.project_id
+             JOIN messages m ON m.id=j.message_id
+             JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
+             WHERE j.status='queued'
+               AND (j.retry_at IS NULL OR j.retry_at<=CAST(unixepoch('subsec')*1000 AS INTEGER))
+             ORDER BY request.rowid, j.id",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut waiting_write_paths: Vec<PathBuf> = Vec::new();
+    let mut invalidated_dependents = false;
+
+    for (id, group_id, project_path, worktree_path, raw_access_mode, cli_name) in candidates {
+        if invalidated_dependents {
+            let still_queued: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE id=? AND status='queued')",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !still_queued {
+                continue;
+            }
         }
         if active
             .values()
-            .any(|job| job.group_id == group_id || job.path == path)
+            .chain(pending_release.iter())
+            .any(|job| job.group_id == group_id)
+        {
+            continue;
+        }
+        let path = match worktrees::resolve_execution_dir(&project_path, worktree_path.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                fail_queued_job(tx, id, &error)?;
+                invalidated_dependents = true;
+                continue;
+            }
+        };
+        let requested_mode = AccessMode::from_db(&raw_access_mode);
+        let access_mode = cli::adapter(&cli_name)
+            .map(|adapter| adapter.effective_access_mode(requested_mode))
+            .unwrap_or(AccessMode::Write);
+        let blocked_by_active = active
+            .values()
+            .chain(pending_release.iter())
+            .any(|running_job| {
+                worktrees::paths_overlap(&path, &running_job.path)
+                    && !(access_mode == AccessMode::ReadOnly
+                        && running_job.access_mode == AccessMode::ReadOnly)
+            });
+        if blocked_by_active {
+            if access_mode == AccessMode::Write {
+                waiting_write_paths.push(path);
+            }
+            continue;
+        }
+        if access_mode == AccessMode::ReadOnly
+            && waiting_write_paths
+                .iter()
+                .any(|waiting| worktrees::paths_overlap(&path, waiting))
         {
             continue;
         }
@@ -169,6 +258,9 @@ pub(super) fn claim_with_data_dir(
                     dispatcher_id: row.get(18)?,
                     collaboration_id: row.get(15)?,
                     collaboration_task_id: row.get(16)?,
+                    access_mode,
+                    group_session_resume: false,
+                    is_context_summary: false,
                 };
                 Ok((
                     job,
@@ -182,6 +274,33 @@ pub(super) fn claim_with_data_dir(
                 ))
             },
         )?;
+
+        if job.session_id.is_none()
+            && !job.resume_required
+            && job.collaboration_task_id.is_none()
+            && cli::adapter(&job.agent.cli).is_ok_and(|adapter| adapter.supports_session_resume())
+        {
+            let stored: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT session_id, working_dir
+                     FROM group_cli_sessions
+                     WHERE group_id=? AND agent_id=? AND cli=?",
+                    (&job.group_id, &job.agent_id, &job.agent.cli),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((session_id, working_dir)) = stored
+                && retry::session_matches(
+                    &job.agent.cli,
+                    Some(&session_id),
+                    Some(&working_dir),
+                    &job.path,
+                )
+            {
+                job.session_id = Some(session_id);
+                job.group_session_resume = true;
+            }
+        }
 
         let (extra_context, attachment_paths) = load_quote_and_attachments(
             tx,
@@ -199,6 +318,10 @@ pub(super) fn claim_with_data_dir(
             append_collaboration_prompt(tx, &mut job, collaboration_id, turn)?;
             if new_input && job.session_id.is_some() {
                 job.resume_input = Some(format!("{request}{extra_context}"));
+            } else if job.group_session_resume && !extra_context.is_empty() {
+                if let Some(resume_input) = &mut job.resume_input {
+                    resume_input.push_str(&extra_context);
+                }
             }
             if !extra_context.is_empty() {
                 job.prompt.push_str(&extra_context);

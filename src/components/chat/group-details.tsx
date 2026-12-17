@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -163,6 +163,8 @@ function TaskCard({
   onLocate: (target: LocateTarget) => void;
   onRetryJob: RunJobAction;
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsButtonRef = useRef<HTMLButtonElement>(null);
   const statusMeta = TASK_STATUS_META[task.status];
   const ownerName = (task.agentId ? agents[task.agentId]?.name : undefined) ?? task.agentName;
   const rework = isReworkTask(task);
@@ -176,7 +178,7 @@ function TaskCard({
       type={locateTarget ? "button" : undefined}
       onClick={locateTarget ? () => onLocate(locateTarget) : undefined}
       className={cn(
-        "block w-full rounded-cards p-3 text-left",
+        "block w-full rounded-cards p-3 pb-0 text-left",
         locateTarget && "cursor-pointer transition-colors hover:bg-foreground/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
       )}
     >
@@ -212,56 +214,6 @@ function TaskCard({
       </span>
 
       <span className="mt-2 block text-[14px] font-medium leading-5 text-foreground wrap-anywhere">{task.title}</span>
-
-      <span className="mt-1.5 flex min-h-5.5 flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5 text-muted-foreground">
-        <span className="truncate font-medium text-foreground/80">{ownerName}</span>
-        {task.dependsOn.length > 0 && (
-          <span className="flex flex-wrap items-center gap-1">
-            <span>依赖</span>
-            {task.dependsOn.map((dependencyKey, index) => {
-              const dependency = taskByKey.get(dependencyKey.toLowerCase());
-              const badge = (
-                <Badge
-                  key={`${dependencyKey}-${index}`}
-                  variant={dependency ? taskBadgeColor(dependency) : "secondary"}
-                  className="px-1.5 py-0 font-mono text-[12px] tracking-normal"
-                >
-                  {dependency?.taskKey ?? dependencyKey}
-                </Badge>
-              );
-              if (!dependency) return badge;
-              return (
-                <Tooltip key={`${dependencyKey}-${index}`}>
-                  <TooltipTrigger asChild>{badge}</TooltipTrigger>
-                  <TooltipContent>
-                    {dependency.taskKey} · {dependency.title}（{TASK_STATUS_META[dependency.status].label}）
-                  </TooltipContent>
-                </Tooltip>
-              );
-            })}
-          </span>
-        )}
-      </span>
-
-      {activeError && (
-        <span
-          role="alert"
-          className="mt-2 block rounded-sm border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere text-destructive"
-        >
-          {activeError}
-        </span>
-      )}
-
-      {paused && taskJob?.error && (
-        <span className="mt-1.5 block text-[12px] leading-5 text-muted-foreground wrap-anywhere">
-          {taskJob.error}
-        </span>
-      )}
-      {previousError && (
-        <span className="mt-1.5 text-[12px] leading-5 text-muted-foreground line-clamp-2 wrap-anywhere">
-          上次失败：{previousError}
-        </span>
-      )}
     </CardContent>
   );
 
@@ -271,11 +223,159 @@ function TaskCard({
       className={cn("rounded-cards border", taskCardTone(task.status))}
     >
       {content}
+      <div className="mt-1.5 flex min-h-5.5 items-center justify-between gap-2 px-3 pb-3 text-[12px] leading-5 text-muted-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="min-w-0 truncate font-medium text-foreground/80">{ownerName}</span>
+          {task.dependsOn.length > 0 && (
+            <span className="flex max-w-[50%] shrink-0 flex-wrap items-center gap-1">
+              <span>依赖</span>
+              {task.dependsOn.map((dependencyKey, index) => {
+                const dependency = taskByKey.get(dependencyKey.toLowerCase());
+                const badge = (
+                  <Badge
+                    key={`${dependencyKey}-${index}`}
+                    variant={dependency ? taskBadgeColor(dependency) : "secondary"}
+                    className="px-1.5 py-0 font-mono text-[12px] tracking-normal"
+                  >
+                    {dependency?.taskKey ?? dependencyKey}
+                  </Badge>
+                );
+                if (!dependency) return badge;
+                return (
+                  <Tooltip key={`${dependencyKey}-${index}`}>
+                    <TooltipTrigger asChild>{badge}</TooltipTrigger>
+                    <TooltipContent>
+                      {dependency.taskKey} · {dependency.title}（{TASK_STATUS_META[dependency.status].label}）
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              })}
+            </span>
+          )}
+        </div>
+        <Button
+          ref={detailsButtonRef}
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto px-0 py-0 text-[12px] font-medium leading-5 tracking-normal text-mention"
+          aria-haspopup="dialog"
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen(true)}
+        >
+          详情
+        </Button>
+      </div>
+      {(activeError || (paused && taskJob?.error) || previousError) && (
+        <div className="px-3 pb-3">
+          {activeError && (
+            <span
+              role="alert"
+              className="block rounded-sm border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[12px] leading-5 whitespace-pre-wrap wrap-anywhere text-destructive"
+            >
+              {activeError}
+            </span>
+          )}
+          {paused && taskJob?.error && (
+            <span className="block text-[12px] leading-5 text-muted-foreground wrap-anywhere">
+              {taskJob.error}
+            </span>
+          )}
+          {previousError && (
+            <span className="text-[12px] leading-5 text-muted-foreground line-clamp-2 wrap-anywhere">
+              上次失败：{previousError}
+            </span>
+          )}
+        </div>
+      )}
       {taskJob && canRetryJob(taskJob) && (
         <div className="flex flex-wrap items-center gap-1 px-3 pb-3">
           <JobControls job={taskJob} onAction={onRetryJob} />
         </div>
       )}
+      <Dialog open={detailsOpen} onOpenChange={setDetailsOpen}>
+        <DialogContent
+          className="max-w-2xl select-text"
+          aria-describedby={undefined}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            detailsButtonRef.current?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="text-heading-sm">阶段 {stageNumber} · {task.taskKey} 详情</DialogTitle>
+          </DialogHeader>
+          <p className="text-[14px] font-medium leading-6 whitespace-pre-wrap wrap-anywhere">{task.title}</p>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-3 text-[14px] leading-6">
+            <dt className="text-muted-foreground">状态</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              <Badge variant={statusMeta.variant} className="text-[12px] tracking-normal">
+                {taskJob ? <JobStatus job={taskJob} /> : statusMeta.label}
+              </Badge>
+              {rework && <Badge variant="orange" className="text-[12px] tracking-normal">返工</Badge>}
+              {parallelCount > 1 && <span>并行 {parallelCount}</span>}
+            </dd>
+            <dt className="text-muted-foreground">负责人</dt>
+            <dd className="wrap-anywhere">{ownerName}</dd>
+            {task.attempt > 1 && (
+              <>
+                <dt className="text-muted-foreground">执行次数</dt>
+                <dd className="tabular-nums">{task.attempt}</dd>
+              </>
+            )}
+            {task.dependsOn.length > 0 && (
+              <>
+                <dt className="text-muted-foreground">依赖任务</dt>
+                <dd className="space-y-2">
+                  {task.dependsOn.map((dependencyKey, index) => {
+                    const dependency = taskByKey.get(dependencyKey.toLowerCase());
+                    return (
+                      <div key={`${dependencyKey}-${index}`} className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge
+                            variant={dependency ? taskBadgeColor(dependency) : "secondary"}
+                            className="font-mono text-[12px] tracking-normal"
+                          >
+                            {dependency?.taskKey ?? dependencyKey}
+                          </Badge>
+                          {dependency && <span className="text-muted-foreground">{TASK_STATUS_META[dependency.status].label}</span>}
+                        </div>
+                        {dependency && <p className="wrap-anywhere">{dependency.title}</p>}
+                      </div>
+                    );
+                  })}
+                </dd>
+              </>
+            )}
+          </dl>
+          {task.description?.trim() && (
+            <section className="space-y-2">
+              <h3 className="text-[14px] font-semibold">任务说明</h3>
+              <p className="text-[14px] leading-6 whitespace-pre-wrap wrap-anywhere">{task.description}</p>
+            </section>
+          )}
+          {task.resultSummary?.trim() && (
+            <section className="space-y-2">
+              <h3 className="text-[14px] font-semibold">执行结果</h3>
+              <p className="text-[14px] leading-6 whitespace-pre-wrap wrap-anywhere">{task.resultSummary}</p>
+            </section>
+          )}
+          {(task.error || taskJob?.error) && (
+            <section className="space-y-2">
+              <h3 className="text-[14px] font-semibold">{task.status === "failed" ? "失败原因" : "执行信息"}</h3>
+              <p className={cn("text-[14px] leading-6 whitespace-pre-wrap wrap-anywhere", task.status === "failed" && "text-destructive")}>
+                {taskJob?.error || task.error}
+              </p>
+            </section>
+          )}
+          {task.lastError && task.lastError !== task.error && task.lastError !== taskJob?.error && (
+            <section className="space-y-2">
+              <h3 className="text-[14px] font-semibold">上次失败</h3>
+              <p className="text-[14px] leading-6 whitespace-pre-wrap wrap-anywhere">{task.lastError}</p>
+            </section>
+          )}
+        </DialogContent>
+      </Dialog>
     </article>
   );
 }

@@ -4,7 +4,7 @@ use rusqlite::{Transaction, params};
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
-    Job,
+    Job, ReplyQueue, context,
     executor::execute,
     parser::Reply,
     progress::emit_progress,
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     collaboration,
-    database::{Database, DbResult, group_members},
+    database::{Database, DbResult, classify_agent_access_mode, group_members},
     git_changes::GitChangeTracker,
     terminal::Terminals,
     terminal_storage::{self, EncodedTerminalSnapshot},
@@ -85,13 +85,15 @@ pub(super) fn save_reply(
         0
     };
     for (id, task) in tasks {
+        let access_mode = classify_agent_access_mode(tx, id, task, None)?;
         tx.execute(
-            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task) VALUES (?,?,?,?)",
-            params![job.group_id, id, message_id, task],
+            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task,access_mode) VALUES (?,?,?,?,?)",
+            params![job.group_id, id, message_id, task, access_mode.as_str()],
         )?;
     }
     release_dependents(tx, job.id)?;
     tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.id])?;
+    context::maybe_enqueue(tx, &job.group_id)?;
     Ok(evicted)
 }
 
@@ -177,7 +179,10 @@ pub(super) async fn handle_job(app: AppHandle, job: Arc<Job>) {
                 }
             };
             match saved {
-                Ok(count) => Ok(count),
+                Ok(count) => {
+                    context::maybe_enqueue(tx, &job.group_id)?;
+                    Ok(count)
+                }
                 Err(error) => {
                     stop_job_chain(tx, &job, &error)?;
                     Ok(0)
@@ -195,5 +200,6 @@ pub(super) async fn handle_job(app: AppHandle, job: Arc<Job>) {
     if evicted > 0 {
         db.reclaim_space();
     }
+    app.state::<ReplyQueue>().wake();
     let _ = app.emit("workspace-changed", ());
 }

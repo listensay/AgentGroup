@@ -11,7 +11,10 @@ use super::{
     store::{load_collaboration, load_tasks, save_chat_message, touch_collaboration},
     truncate_chars,
 };
-use crate::{database::DbResult, terminal_storage::EncodedTerminalSnapshot};
+use crate::{
+    database::{DbResult, classify_agent_access_mode},
+    terminal_storage::EncodedTerminalSnapshot,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_rework(
@@ -325,9 +328,17 @@ pub(crate) fn try_resume_on_user_message(
 
     if tasks.is_empty() {
         touch_collaboration(tx, collab_id, "planning")?;
+        let coordinator_id = collab.coordinator_id.as_deref().ok_or("缺少协作协调者")?;
+        let access_mode = classify_agent_access_mode(tx, coordinator_id, text, None)?;
         tx.execute(
-            "INSERT INTO reply_jobs(group_id,agent_id,message_id,collaboration_id) VALUES (?,?,?,?)",
-            params![group_id, collab.coordinator_id, new_message_id, collab_id],
+            "INSERT INTO reply_jobs(group_id,agent_id,message_id,collaboration_id,access_mode) VALUES (?,?,?,?,?)",
+            params![
+                group_id,
+                coordinator_id,
+                new_message_id,
+                collab_id,
+                access_mode.as_str()
+            ],
         )?;
     } else {
         tx.execute(

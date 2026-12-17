@@ -1,6 +1,6 @@
 import { useRef, useState, type RefObject } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { Bot, ChevronRight, CircleAlert, CirclePause, Clock, Ellipsis, Folder, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
+import { Bot, ChevronRight, CircleAlert, CirclePause, Clock, Ellipsis, Folder, GitBranch, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -10,7 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { groupJobStatus, JOB_STATUS_LABEL, type AgentCatalog, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
+import { groupJobStatus, groupWorktreeLabel, JOB_STATUS_LABEL, type AgentCatalog, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
 
 export type Page = "chat" | "members" | "settings";
 type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
@@ -91,6 +91,7 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
   const menuLabel = `${group.name}的操作`;
   const PinIcon = group.pinnedAt ? PinOff : Pin;
   const status = groupJobStatus(group.jobs);
+  const worktreeLabel = groupWorktreeLabel(group);
 
   function menuItems(Item: typeof DropdownMenuItem, trigger: RefObject<HTMLButtonElement | null>) {
     function openDialog(action: GroupAction) {
@@ -124,6 +125,11 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
           <Button type="button" ref={row} variant="ghost" className="h-auto min-h-10 w-full min-w-0 justify-start gap-2 rounded-nav px-2 py-1 pr-10 text-body-sm font-medium hover:bg-sidebar-accent aria-current:bg-sidebar-accent aria-current:text-sidebar-accent-foreground aria-current:hover:bg-sidebar-accent" aria-current={current || undefined}
             onClick={() => onSelect(group.id)}>
             {group.pinnedAt != null && <Pin className="size-3.5 shrink-0 text-muted-foreground" role="img" aria-label="已置顶" />}
+            {worktreeLabel && (
+              <span className="inline-flex shrink-0 text-muted-foreground" title={`Worktree: ${worktreeLabel}`}>
+                <GitBranch className="size-3.5" aria-hidden="true" />
+              </span>
+            )}
             <span className="truncate">{group.name}</span>
             <GroupStatusMark status={status} />
           </Button>

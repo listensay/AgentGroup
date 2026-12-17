@@ -482,6 +482,14 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn stop_session(&self, id: i64) -> bool {
+        let session = self.sessions.lock().unwrap().get(&id).cloned();
+        match session {
+            Some(session) => session.stop(),
+            None => true,
+        }
+    }
+
     pub(crate) fn prune(&self, jobs: &HashSet<i64>) {
         self.sessions.lock().unwrap().retain(|id, session| {
             if *id < 0 || jobs.contains(id) {

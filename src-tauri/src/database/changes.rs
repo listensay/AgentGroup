@@ -10,16 +10,31 @@ use super::{
 };
 use crate::{
     attachments::{self, MAX_ATTACHMENTS_PER_MESSAGE, StagedAttachment},
+    cli::AccessMode,
     collaboration, group_naming,
     replies::ReplyQueue,
     roles::ROLES,
+    worktrees::{self, PreparedWorktree, WorktreeConfig},
 };
+
+pub(crate) fn classify_agent_access_mode(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    text: &str,
+    requested: Option<AccessMode>,
+) -> DbResult<AccessMode> {
+    let cli: String = tx.query_row("SELECT cli FROM agents WHERE id=?", [agent_id], |row| {
+        row.get(0)
+    })?;
+    Ok(AccessMode::classify(&cli, text, requested))
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn send_message(tx: &Transaction<'_>, group_id: &str, text: &str) -> DbResult<()> {
-    send_message_with_options(tx, None, group_id, text, &[], None)
+    send_message_with_access_mode(tx, None, group_id, text, &[], None, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn send_message_with_options(
     tx: &Transaction<'_>,
     data_dir: Option<&Path>,
@@ -27,6 +42,18 @@ pub(crate) fn send_message_with_options(
     text: &str,
     attachments_list: &[StagedAttachment],
     quote_id: Option<&str>,
+) -> DbResult<()> {
+    send_message_with_access_mode(tx, data_dir, group_id, text, attachments_list, quote_id, None)
+}
+
+pub(crate) fn send_message_with_access_mode(
+    tx: &Transaction<'_>,
+    data_dir: Option<&Path>,
+    group_id: &str,
+    text: &str,
+    attachments_list: &[StagedAttachment],
+    quote_id: Option<&str>,
+    access_mode: Option<AccessMode>,
 ) -> DbResult<()> {
     if attachments_list.len() > MAX_ATTACHMENTS_PER_MESSAGE {
         return Err(format!("单条消息最多添加 {MAX_ATTACHMENTS_PER_MESSAGE} 张图片").into());
@@ -96,7 +123,13 @@ pub(crate) fn send_message_with_options(
         }
     }
     if mentioned_ids.len() >= 2 {
-        collaboration::create_collaboration(tx, group_id, &message_id, &mentioned_ids)?;
+        collaboration::create_collaboration_with_access_mode(
+            tx,
+            group_id,
+            &message_id,
+            &mentioned_ids,
+            access_mode,
+        )?;
     } else if !collaboration::try_resume_on_user_message(
         tx,
         group_id,
@@ -118,9 +151,11 @@ pub(crate) fn send_message_with_options(
                 mentioned_ids.iter().any(|target| target == id)
             };
             if addressed {
+                let resolved_mode =
+                    classify_agent_access_mode(tx, id, stored_text, access_mode)?;
                 tx.execute(
-                    "INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES (?,?,?)",
-                    params![group_id, id, message_id],
+                    "INSERT INTO reply_jobs(group_id,agent_id,message_id,access_mode) VALUES (?,?,?,?)",
+                    params![group_id, id, message_id, resolved_mode.as_str()],
                 )?;
             }
         }
@@ -204,6 +239,8 @@ pub(crate) enum Change {
         name: String,
         topic: String,
         members: Option<Vec<String>>,
+        #[serde(default)]
+        worktree: Option<WorktreeConfig>,
     },
     AddGroupMembers {
         id: String,
@@ -232,6 +269,8 @@ pub(crate) enum Change {
         attachments: Vec<StagedAttachment>,
         #[serde(default)]
         quote_id: Option<String>,
+        #[serde(default)]
+        access_mode: Option<AccessMode>,
     },
     RetryJob {
         id: i64,
@@ -248,13 +287,14 @@ pub(crate) enum Change {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_change(tx: &Transaction<'_>, change: Change) -> DbResult<()> {
-    apply_change_with_dir(tx, None, change)
+    apply_change_with_prepared(tx, None, change, None)
 }
 
-pub(super) fn apply_change_with_dir(
+fn apply_change_with_prepared(
     tx: &Transaction<'_>,
     data_dir: Option<&Path>,
     change: Change,
+    prepared_worktree: Option<&PreparedWorktree>,
 ) -> DbResult<()> {
     match change {
         Change::SaveProject { id, name, path } => {
@@ -287,51 +327,153 @@ pub(super) fn apply_change_with_dir(
             name,
             topic,
             members,
+            worktree,
         } => {
             let new = id.is_none();
             let topic = topic.trim();
             if new && topic.is_empty() {
                 return Err("请输入群组需求".into());
             }
-            let id = match id {
-                Some(id) => {
-                    tx.execute(
-                        "DELETE FROM group_naming_jobs WHERE group_id=? AND EXISTS (
-                            SELECT 1 FROM chat_groups WHERE id=? AND (name<>? OR topic<>?)
-                         )",
-                        params![id, id, name.trim(), topic],
-                    )?;
-                    changed(tx.execute(
-                        "UPDATE chat_groups SET name=?,topic=? WHERE id=?",
-                        (name.trim(), topic, &id),
-                    )?)?;
-                    id
-                }
-                None => tx.query_row(
-                    "INSERT INTO chat_groups(project_id,name,topic) VALUES (?,?,?) RETURNING id",
-                    (project_id.as_str(), topic, topic),
-                    |r| r.get(0),
-                )?,
-            };
-            if let Some(members) = members {
-                set_members(tx, &id, &members)?;
-            } else if new {
-                let mut members = collect_rows(
-                    tx,
-                    "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
-                    [],
-                    |row| row.get::<_, String>(0),
+            let mut inline_prepared: Option<PreparedWorktree> = None;
+            let resolved_worktree = if let Some(pre) = prepared_worktree {
+                Some(pre)
+            } else if let Some(config) = &worktree {
+                let project_path: String = tx
+                    .query_row("SELECT path FROM projects WHERE id=?", [&project_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?
+                    .ok_or("项目不存在")?;
+                let hint = if !name.trim().is_empty() {
+                    Some(name.trim())
+                } else {
+                    Some(topic)
+                };
+                let prepared = worktrees::prepare_worktree(
+                    Path::new(&project_path),
+                    data_dir,
+                    &project_id,
+                    hint,
+                    config,
                 )?;
-                members.sort_by_key(|id| {
-                    ROLES.iter().position(|role| role.id == id).unwrap_or(ROLES.len())
-                });
-                set_members(tx, &id, &members)?;
-            }
-            if new {
-                tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [&project_id])?;
-                tx.execute("UPDATE preferences SET selected=? WHERE id=1", [&id])?;
-                send_message(tx, &id, topic)?;
-                group_naming::enqueue(tx, &id, topic)?;
+                inline_prepared = Some(prepared);
+                inline_prepared.as_ref()
+            } else {
+                None
+            };
+
+            let save_result = (|| -> DbResult<()> {
+                let id = match id {
+                    Some(id) => {
+                        if let Some(wt) = resolved_worktree {
+                            let existing_wt: Option<String> = tx
+                                .query_row(
+                                    "SELECT worktree_path FROM chat_groups WHERE id=?",
+                                    [&id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .ok_or("记录已不存在")?;
+                            if existing_wt != wt.path {
+                                let has_running: bool = tx.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE group_id=? AND status='running')",
+                                    [&id],
+                                    |r| r.get(0),
+                                )?;
+                                if has_running {
+                                    return Err("群组有任务正在执行，完成后再更改 Worktree".into());
+                                }
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM group_naming_jobs WHERE group_id=? AND EXISTS (
+                                SELECT 1 FROM chat_groups WHERE id=? AND (name<>? OR topic<>?)
+                             )",
+                            params![id, id, name.trim(), topic],
+                        )?;
+                        if let Some(wt) = resolved_worktree {
+                            let old_wt: Option<String> = tx
+                                .query_row(
+                                    "SELECT worktree_path FROM chat_groups WHERE id=?",
+                                    [&id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .flatten();
+                            changed(tx.execute(
+                                "UPDATE chat_groups
+                                 SET name=?, topic=?, worktree_path=?, worktree_branch=?, worktree_managed=?
+                                 WHERE id=?",
+                                params![
+                                    name.trim(),
+                                    topic,
+                                    wt.path,
+                                    wt.branch,
+                                    wt.managed,
+                                    &id
+                                ],
+                            )?)?;
+                            if old_wt != wt.path {
+                                tx.execute(
+                                    "DELETE FROM group_cli_sessions WHERE group_id=?",
+                                    [&id],
+                                )?;
+                            }
+                        } else {
+                            changed(tx.execute(
+                                "UPDATE chat_groups SET name=?,topic=? WHERE id=?",
+                                (name.trim(), topic, &id),
+                            )?)?;
+                        }
+                        id
+                    }
+                    None => {
+                        let (wt_path, wt_branch, wt_managed) = match resolved_worktree {
+                            Some(wt) => (wt.path.as_deref(), wt.branch.as_deref(), wt.managed),
+                            None => (None, None, false),
+                        };
+                        tx.query_row(
+                            "INSERT INTO chat_groups(project_id,name,topic,worktree_path,worktree_branch,worktree_managed)
+                             VALUES (?,?,?,?,?,?) RETURNING id",
+                            params![
+                                project_id.as_str(),
+                                topic,
+                                topic,
+                                wt_path,
+                                wt_branch,
+                                wt_managed
+                            ],
+                            |r| r.get(0),
+                        )?
+                    }
+                };
+                if let Some(members) = members {
+                    set_members(tx, &id, &members)?;
+                } else if new {
+                    let mut members = collect_rows(
+                        tx,
+                        "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    members.sort_by_key(|id| {
+                        ROLES.iter().position(|role| role.id == id).unwrap_or(ROLES.len())
+                    });
+                    set_members(tx, &id, &members)?;
+                }
+                if new {
+                    tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [&project_id])?;
+                    tx.execute("UPDATE preferences SET selected=? WHERE id=1", [&id])?;
+                    send_message(tx, &id, topic)?;
+                    group_naming::enqueue(tx, &id, topic)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = save_result {
+                if let Some(prepared) = &inline_prepared {
+                    prepared.rollback_if_created();
+                }
+                return Err(error);
             }
         }
         Change::AddGroupMembers { id, members } => {
@@ -381,13 +523,15 @@ pub(super) fn apply_change_with_dir(
             text,
             attachments,
             quote_id,
-        } => send_message_with_options(
+            access_mode,
+        } => send_message_with_access_mode(
             tx,
             data_dir,
             &group_id,
             &text,
             &attachments,
             quote_id.as_deref(),
+            access_mode,
         )?,
         Change::RetryJob { id } => crate::replies::requeue(tx, id, false)?,
         Change::RestartJob { id } => crate::replies::requeue(tx, id, true)?,
@@ -432,7 +576,56 @@ pub(super) fn change_workspace(
         change,
         Change::DeleteProject { .. } | Change::DeleteGroup { .. } | Change::DeleteAgent { .. }
     );
-    let (mut updated, removed_attachments) = db.transaction(|tx| {
+    let prepared_worktree = match &change {
+        Change::SaveGroup {
+            id,
+            project_id,
+            name,
+            topic,
+            worktree: Some(config),
+            ..
+        } => {
+            if id.is_none() && topic.trim().is_empty() {
+                return Err("请输入群组需求".into());
+            }
+            let (project_path, has_running) = db.transaction(|tx| {
+                let project_path: String = tx
+                    .query_row("SELECT path FROM projects WHERE id=?", [project_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?
+                    .ok_or("项目不存在")?;
+                let has_running = if let Some(group_id) = id {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE group_id=? AND status='running')",
+                        [group_id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    false
+                };
+                Ok((project_path, has_running))
+            })?;
+            if has_running && !matches!(config, WorktreeConfig::None) {
+                return Err("群组有任务正在执行，完成后再更改 Worktree".into());
+            }
+            let hint = if !name.trim().is_empty() {
+                Some(name.trim())
+            } else {
+                Some(topic.trim())
+            };
+            Some(worktrees::prepare_worktree(
+                Path::new(&project_path),
+                Some(db.data_dir()),
+                project_id,
+                hint,
+                config,
+            )?)
+        }
+        _ => None,
+    };
+
+    let tx_result = db.transaction(|tx| {
         let removed_attachments = match &change {
             Change::DeleteProject { id } => collect_rows(
                 tx,
@@ -453,14 +646,23 @@ pub(super) fn change_workspace(
             )?,
             _ => Vec::new(),
         };
-        apply_change_with_dir(tx, Some(db.data_dir()), change)?;
+        apply_change_with_prepared(tx, Some(db.data_dir()), change, prepared_worktree.as_ref())?;
         tx.execute(
             "UPDATE preferences SET selected=(SELECT id FROM chat_groups ORDER BY pinned_at DESC,rowid DESC LIMIT 1)
              WHERE id=1 AND selected IS NULL",
             [],
         )?;
         Ok((workspace::snapshot_raw(tx, db.data_dir())?, removed_attachments))
-    })?;
+    });
+    let (mut updated, removed_attachments) = match tx_result {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(prepared) = &prepared_worktree {
+                prepared.rollback_if_created();
+            }
+            return Err(error);
+        }
+    };
     queue.wake();
     workspace::populate_default_models(&mut updated, db.data_dir());
     if !removed_attachments.is_empty() {

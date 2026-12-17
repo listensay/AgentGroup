@@ -14,10 +14,11 @@ pub(crate) use recovery::{
     recover_interrupted, try_resume_on_user_message,
 };
 pub(crate) use store::{
-    collect_handoff_lines, create_collaboration, fail_job, load_context, mark_task_running,
+    collect_handoff_lines, create_collaboration_with_access_mode, fail_job,
+    load_context, mark_task_running,
 };
 #[cfg(test)]
-pub(crate) use store::{claim_task, load_tasks};
+pub(crate) use store::{claim_task, create_collaboration, load_tasks};
 
 use crate::database::Agent;
 

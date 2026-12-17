@@ -6,11 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{OptionalExtension, Transaction, params_from_iter};
+use rusqlite::{Transaction, params_from_iter};
 use serde::Serialize;
 use tauri::State;
 
-use crate::database::Database;
+use crate::{database::Database, worktrees};
 
 const FILE_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_SCAN_ENTRIES: usize = 10_000;
@@ -247,10 +247,10 @@ pub(crate) fn filter_project_files(
         .collect()
 }
 
-fn load_project_files(project_id: &str, root: PathBuf) -> Vec<ProjectFileEntry> {
+fn load_project_files(cache_key: &str, root: PathBuf) -> Vec<ProjectFileEntry> {
     let cache = FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(project_id)
+        && let Some(cached) = guard.get(cache_key)
         && cached.root == root
         && cached.scanned_at.elapsed() < FILE_CACHE_TTL
     {
@@ -259,7 +259,7 @@ fn load_project_files(project_id: &str, root: PathBuf) -> Vec<ProjectFileEntry> 
     let entries = scan_directory(&root);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
-            project_id.to_owned(),
+            cache_key.to_owned(),
             CachedProjectFiles {
                 root,
                 scanned_at: Instant::now(),
@@ -276,25 +276,16 @@ pub(crate) async fn search_project_files(
     project_id: String,
     query: String,
     limit: Option<usize>,
+    group_id: Option<String>,
 ) -> Result<Vec<ProjectFileEntry>, String> {
-    let project_path = db
-        .transaction(|tx| {
-            Ok(tx
-                .query_row(
-                    "SELECT path FROM projects WHERE id=?",
-                    [&project_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?)
-        })?
-        .ok_or_else(|| "项目不存在".to_owned())?;
-    let root = PathBuf::from(project_path);
-    if !root.is_absolute() || !root.is_dir() {
-        return Ok(Vec::new());
-    }
+    let root = db.transaction(|tx| {
+        worktrees::resolve_project_or_group_dir(tx, &project_id, group_id.as_deref())
+            .map_err(Into::into)
+    })?;
+    let cache_key = root.to_string_lossy().into_owned();
     let limit = limit.unwrap_or(DEFAULT_FILE_LIMIT).clamp(1, 100);
     tokio::task::spawn_blocking(move || {
-        let entries = load_project_files(&project_id, root);
+        let entries = load_project_files(&cache_key, root);
         filter_project_files(&entries, &query, limit)
     })
     .await

@@ -15,6 +15,7 @@ mod terminal;
 mod terminal_storage;
 mod workbench;
 mod workspace_search;
+mod worktrees;
 mod updates;
 
 use tauri::Manager;
@@ -78,6 +79,7 @@ pub fn run() {
             app.manage(terminal::Terminals::default());
             app.manage(updates::Updates::default());
             tauri::async_runtime::spawn(replies::run(app.handle().clone()));
+            tauri::async_runtime::spawn(replies::run_context_summaries(app.handle().clone()));
             tauri::async_runtime::spawn(group_naming::run(app.handle().clone()));
             Ok(())
         })
@@ -102,6 +104,7 @@ pub fn run() {
             workspace_search::search_messages,
             git_changes::get_project_git_changes,
             git_changes::get_project_git_diff,
+            worktrees::list_project_worktrees,
             database::get_workspace,
             database::change_workspace,
             database::save_draft,

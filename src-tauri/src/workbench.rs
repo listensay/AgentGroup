@@ -4,6 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use serde::Serialize;
@@ -13,9 +14,11 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::process::Command;
 
 use crate::{
-    cli::{self, Adapter, Driver},
+    cli::{self, AccessMode, Adapter, Driver},
     database::{Database, DbResult},
 };
+
+static AGY_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub(crate) struct Workbench {
     pub adapter: &'static Adapter,
@@ -232,7 +235,7 @@ impl Workbench {
         project: &Path,
         control: &Path,
     ) -> DbResult<()> {
-        self.for_task_with_dirs(command, project, control, &[], false)
+        self.for_task_with_dirs(command, project, control, &[], false, AccessMode::Write)
     }
 
     pub fn for_task_with_dirs(
@@ -242,12 +245,18 @@ impl Workbench {
         control: &Path,
         extra_dirs: &[&Path],
         track_input: bool,
+        access_mode: AccessMode,
     ) -> DbResult<()> {
         self.configure(command, project);
+        let effective_mode = self.adapter.effective_access_mode(access_mode);
         match self.adapter.driver {
-            Driver::Codex => self.codex_task(command, project, extra_dirs),
-            Driver::Claude => self.claude_task(command, project, control, extra_dirs, track_input),
-            Driver::Agy => self.agy_task(command, project, control, extra_dirs, track_input),
+            Driver::Codex => self.codex_task(command, project, extra_dirs, effective_mode),
+            Driver::Claude => {
+                self.claude_task(command, project, control, extra_dirs, track_input, effective_mode)
+            }
+            Driver::Agy => {
+                self.agy_task(command, project, control, extra_dirs, track_input, effective_mode)
+            }
         }
     }
 
@@ -256,6 +265,7 @@ impl Workbench {
         command: &mut Command,
         project: &Path,
         extra_dirs: &[&Path],
+        access_mode: AccessMode,
     ) -> DbResult<()> {
         // Trust this invocation's project without replacing member settings.
         let key = toml::Value::String(project.to_string_lossy().into_owned());
@@ -268,9 +278,8 @@ impl Workbench {
             .args(["-c", "allow_login_shell=false"])
             .arg("-c")
             .arg(format!("shell_environment_policy.set={tool_env}"));
-        command
-            .args([self.adapter.permission_flag, "--add-dir"])
-            .arg(project);
+        self.adapter.apply_permission_args(command, access_mode);
+        command.arg("--add-dir").arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
         }
@@ -284,6 +293,7 @@ impl Workbench {
         control: &Path,
         extra_dirs: &[&Path],
         track_input: bool,
+        access_mode: AccessMode,
     ) -> DbResult<()> {
         let hook = format!("{} --reply-hook {}", shell_quote(&env::current_exe()?.to_string_lossy()), shell_quote(&control.to_string_lossy()));
         let hooks: serde_json::Map<String, Value> = ["SessionStart", "Stop", "StopFailure", "Interrupt"]
@@ -302,19 +312,25 @@ impl Workbench {
         command
             .envs(provider_env)
             .arg("--mcp-config")
-            .arg(&self.mcp)
-            .args([self.adapter.permission_flag, "--add-dir"])
-            .arg(project);
+            .arg(&self.mcp);
+        self.adapter.apply_permission_args(command, access_mode);
+        command.arg("--add-dir").arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
         }
-        command
-            .arg("--settings")
-            .arg(json!({
-                "hooks":hooks,
-                "skipDangerousModePermissionPrompt":true,
-                "sandbox":{"enabled":false}
-            }).to_string());
+        let settings = if access_mode == AccessMode::ReadOnly {
+            json!({
+                "hooks": hooks,
+                "sandbox": {"enabled": false}
+            })
+        } else {
+            json!({
+                "hooks": hooks,
+                "skipDangerousModePermissionPrompt": true,
+                "sandbox": {"enabled": false}
+            })
+        };
+        command.arg("--settings").arg(settings.to_string());
         Ok(())
     }
 
@@ -324,34 +340,41 @@ impl Workbench {
         project: &Path,
         control: &Path,
         extra_dirs: &[&Path],
-        track_input: bool,
+        _track_input: bool,
+        access_mode: AccessMode,
     ) -> DbResult<()> {
         let workspace = self.config_dir.parent().unwrap();
-        let reply_server = json!({"command":env::current_exe()?,"args":["--reply-control"]});
-        let mut config: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
-        config["mcpServers"].as_object_mut().ok_or("缺少 mcpServers 对象")?
-            .insert("agentgroup_reply".into(), reply_server);
-        atomic_write(&self.mcp, &config.to_string())?;
-        let hook_path = self.config_dir.join("hooks.json");
-        let mut hooks: Value = match fs::read_to_string(&hook_path) {
-            Ok(text) => serde_json::from_str(&text)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
-            Err(error) => return Err(error.into()),
-        };
-        let hook = json!({"type":"command","command":format!("{} --reply-hook", shell_quote(&env::current_exe()?.to_string_lossy())),"timeout":5});
-        let mut events = json!({
-            "SessionStart":[hook.clone()],
-            "Stop":[hook.clone()]
-        });
-        if track_input {
-            events["PreInvocation"] = json!([hook]);
+        {
+            // Serialize shared member config writes across concurrent worktree runs.
+            let _guard = AGY_CONFIG_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .map_err(|_| "配置锁不可用")?;
+            let reply_server = json!({"command":env::current_exe()?,"args":["--reply-control"]});
+            let mut config: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
+            config["mcpServers"].as_object_mut().ok_or("缺少 mcpServers 对象")?
+                .insert("agentgroup_reply".into(), reply_server);
+            atomic_write(&self.mcp, &config.to_string())?;
+            let hook_path = self.config_dir.join("hooks.json");
+            let mut hooks: Value = match fs::read_to_string(&hook_path) {
+                Ok(text) => serde_json::from_str(&text)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+                Err(error) => return Err(error.into()),
+            };
+            let hook = json!({"type":"command","command":format!("{} --reply-hook", shell_quote(&env::current_exe()?.to_string_lossy())),"timeout":5});
+            let events = json!({
+                "SessionStart":[hook.clone()],
+                "PreInvocation":[hook.clone()],
+                "Stop":[hook]
+            });
+            hooks.as_object_mut().ok_or("Hooks 配置必须是对象")?
+                .insert("agentgroup_reply".into(), events);
+            atomic_write(&hook_path, &hooks.to_string())?;
         }
-        hooks.as_object_mut().ok_or("Hooks 配置必须是对象")?
-            .insert("agentgroup_reply".into(), events);
-        atomic_write(&hook_path, &hooks.to_string())?;
+        command.env("AGENTGROUP_REPLY_CONTROL", control);
+        self.adapter.apply_permission_args(command, access_mode);
         command
-            .env("AGENTGROUP_REPLY_CONTROL", control)
-            .args([self.adapter.permission_flag, "--add-dir"])
+            .arg("--add-dir")
             .arg(project)
             .arg("--add-dir")
             .arg(workspace);

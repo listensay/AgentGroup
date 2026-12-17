@@ -33,11 +33,37 @@ export interface Project {
   collapsed: boolean;
 }
 
+export type AccessMode = "read_only" | "write";
+
+export type WorktreeConfig =
+  | { mode: "none" }
+  | { mode: "existing"; path: string }
+  | { mode: "create"; branch?: string; baseRef?: string };
+
+export interface GitWorktreeEntry {
+  path: string;
+  branch: string | null;
+  head: string | null;
+  detached: boolean;
+  isMain: boolean;
+  locked: boolean;
+  prunable: boolean;
+  exists: boolean;
+}
+
+export interface ProjectWorktreesReport {
+  isRepo: boolean;
+  repoRoot: string | null;
+  worktrees: GitWorktreeEntry[];
+  error: string | null;
+}
+
 export interface ReplyJob {
   id: number;
   agentId: string;
   messageId: string;
   status: "queued" | "running" | "failed" | "interrupted" | "retrying" | "waiting";
+  accessMode?: AccessMode;
   retryCount?: number;
   retryAt?: number | null;
   hasSession?: boolean;
@@ -189,8 +215,20 @@ export interface Group {
   topic: string;
   draft: string;
   pinnedAt: number | null;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  worktreeManaged?: boolean;
   members: AgentId[];
   jobs: ReplyJob[];
+}
+
+export function groupWorktreeLabel(group: Pick<Group, "worktreePath" | "worktreeBranch">): string | null {
+  const branch = group.worktreeBranch?.trim();
+  if (branch) return branch;
+  const rawPath = group.worktreePath?.trim();
+  if (!rawPath) return null;
+  const normalized = rawPath.replace(/[\\/]+$/, "");
+  return normalized.split(/[\\/]/).at(-1) || normalized;
 }
 
 export interface Message {

@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use serde_json::Value;
@@ -12,10 +13,29 @@ use crate::{
     reply_control::{Completion, mark_input_received, record_failure},
 };
 
+#[derive(Default)]
+struct ActiveRollouts {
+    claimed_files: HashSet<PathBuf>,
+    unpinned_counts: HashMap<(PathBuf, PathBuf), usize>,
+}
+
+static ACTIVE_ROLLOUTS: OnceLock<Mutex<ActiveRollouts>> = OnceLock::new();
+
+fn active_rollouts() -> &'static Mutex<ActiveRollouts> {
+    ACTIVE_ROLLOUTS.get_or_init(|| Mutex::new(ActiveRollouts::default()))
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub(crate) struct Rollout {
     root: PathBuf,
     cwd: PathBuf,
     target_session_id: Option<String>,
+    expected_prompt: Option<String>,
+    unpinned_key: Option<(PathBuf, PathBuf)>,
+    claimed_paths: Vec<PathBuf>,
     checked: HashSet<PathBuf>,
     files: Vec<BufReader<File>>,
     session_id: Option<String>,
@@ -23,6 +43,25 @@ pub(crate) struct Rollout {
     turn: Option<String>,
     text: String,
     error: Option<String>,
+}
+
+impl Drop for Rollout {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_rollouts().lock() {
+            for path in self.claimed_paths.drain(..) {
+                guard.claimed_files.remove(&path);
+            }
+            if let Some(key) = self.unpinned_key.take()
+                && let Some(count) = guard.unpinned_counts.get_mut(&key)
+            {
+                if *count <= 1 {
+                    guard.unpinned_counts.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
 }
 
 fn files(directory: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -81,15 +120,103 @@ fn session_meta_id(value: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+fn extract_user_prompt_from_record(value: &Value) -> Option<String> {
+    if value["type"] == "event_msg" && value["payload"]["type"] == "user_message" {
+        return value["payload"]["message"]
+            .as_str()
+            .or_else(|| value["payload"]["text"].as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+    }
+    if value["type"] == "response_item" {
+        let message = &value["payload"];
+        if message["type"] == "message" && message["role"] == "user" {
+            let joined = message["content"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let trimmed = joined.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+enum PromptMatch {
+    Pending,
+    Matched,
+    Mismatched,
+}
+
+fn peek_prompt_match(file: &mut BufReader<File>, expected_prompt: &str) -> io::Result<PromptMatch> {
+    let start_pos = file.stream_position()?;
+    let expected = expected_prompt.trim();
+    let mut result = PromptMatch::Pending;
+    for _ in 0..32 {
+        let mut line = String::new();
+        file.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(observed) = extract_user_prompt_from_record(&value) {
+            let matched = observed == expected
+                || observed.contains(expected)
+                || expected.contains(&observed);
+            result = if matched {
+                PromptMatch::Matched
+            } else {
+                PromptMatch::Mismatched
+            };
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start_pos))?;
+    Ok(result)
+}
+
 impl Rollout {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(config: &Path, cwd: &Path) -> DbResult<Self> {
+        Self::new_for_prompt(config, cwd, None)
+    }
+
+    pub(crate) fn new_for_prompt(
+        config: &Path,
+        cwd: &Path,
+        expected_prompt: Option<&str>,
+    ) -> DbResult<Self> {
         let root = config.join("sessions");
         let mut existing = Vec::new();
         files(&root, &mut existing)?;
+        let key = (canonical_or_owned(&root), canonical_or_owned(cwd));
+        if let Ok(mut guard) = active_rollouts().lock() {
+            *guard.unpinned_counts.entry(key.clone()).or_insert(0) += 1;
+        }
         Ok(Self {
             root,
             cwd: cwd.into(),
             target_session_id: None,
+            expected_prompt: expected_prompt
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+            unpinned_key: Some(key),
+            claimed_paths: Vec::new(),
             checked: existing.into_iter().collect(),
             files: Vec::new(),
             session_id: None,
@@ -106,6 +233,7 @@ impl Rollout {
         files(&root, &mut existing)?;
         let mut checked = HashSet::with_capacity(existing.len());
         let mut watched = Vec::new();
+        let mut claimed_paths = Vec::new();
         for path in existing {
             checked.insert(path.clone());
             let mut file = BufReader::new(File::open(&path)?);
@@ -120,15 +248,24 @@ impl Rollout {
             if is_root_session_meta(&value) && session_meta_id(&value) == Some(session_id) {
                 file.seek(SeekFrom::End(0))?;
                 watched.push(file);
+                claimed_paths.push(canonical_or_owned(&path));
             }
         }
         if watched.is_empty() {
             return Ok(None);
         }
+        if let Ok(mut guard) = active_rollouts().lock() {
+            for path in &claimed_paths {
+                guard.claimed_files.insert(path.clone());
+            }
+        }
         Ok(Some(Self {
             root,
             cwd: cwd.into(),
             target_session_id: Some(session_id.to_owned()),
+            expected_prompt: None,
+            unpinned_key: None,
+            claimed_paths,
             checked,
             files: watched,
             session_id: Some(session_id.to_owned()),
@@ -147,6 +284,18 @@ impl Rollout {
         self.model.as_deref()
     }
 
+    fn release_unpinned_slot(&mut self, guard: &mut ActiveRollouts) {
+        if let Some(key) = self.unpinned_key.take()
+            && let Some(count) = guard.unpinned_counts.get_mut(&key)
+        {
+            if *count <= 1 {
+                guard.unpinned_counts.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     pub(crate) fn discover_files(&mut self) -> DbResult<()> {
         if self.target_session_id.is_none() && !self.files.is_empty() {
             return Ok(());
@@ -157,6 +306,23 @@ impl Rollout {
             if self.checked.contains(&path) {
                 continue;
             }
+            let canonical_path = canonical_or_owned(&path);
+            let (already_claimed, concurrent_unpinned) = active_rollouts()
+                .lock()
+                .map(|guard| {
+                    let claimed = guard.claimed_files.contains(&canonical_path);
+                    let count = self
+                        .unpinned_key
+                        .as_ref()
+                        .and_then(|key| guard.unpinned_counts.get(key).copied())
+                        .unwrap_or(1);
+                    (claimed, count > 1)
+                })
+                .unwrap_or((false, false));
+            if self.target_session_id.is_none() && already_claimed {
+                self.checked.insert(path);
+                continue;
+            }
             let mut file = BufReader::new(File::open(&path)?);
             let mut line = String::new();
             file.read_line(&mut line)?;
@@ -164,23 +330,59 @@ impl Rollout {
             if !line.ends_with('\n') {
                 continue;
             }
-            self.checked.insert(path);
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                self.checked.insert(path);
                 continue;
             };
             if !is_root_session_meta(&value) {
+                self.checked.insert(path);
                 continue;
             }
             if let Some(target) = &self.target_session_id {
+                self.checked.insert(path);
                 if session_meta_id(&value) == Some(target.as_str()) {
+                    if let Ok(mut guard) = active_rollouts().lock() {
+                        guard.claimed_files.insert(canonical_path.clone());
+                    }
+                    self.claimed_paths.push(canonical_path);
                     self.files.push(file);
                 }
             } else if let Some(cwd) = value["payload"]["cwd"].as_str().map(Path::new)
                 && (cwd == self.cwd || same_directory(cwd, &self.cwd))
             {
+                if concurrent_unpinned
+                    && let Some(expected) = self.expected_prompt.as_deref()
+                {
+                    match peek_prompt_match(&mut file, expected)? {
+                        PromptMatch::Pending => continue,
+                        PromptMatch::Mismatched => {
+                            self.checked.insert(path);
+                            continue;
+                        }
+                        PromptMatch::Matched => (),
+                    }
+                }
+                let claimed = active_rollouts()
+                    .lock()
+                    .map(|mut guard| {
+                        if guard.claimed_files.insert(canonical_path.clone()) {
+                            self.release_unpinned_slot(&mut guard);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                self.checked.insert(path);
+                if !claimed {
+                    continue;
+                }
+                self.claimed_paths.push(canonical_path);
                 self.session_id = session_meta_id(&value).map(str::to_owned);
                 self.files.push(file);
                 break;
+            } else {
+                self.checked.insert(path);
             }
         }
         Ok(())

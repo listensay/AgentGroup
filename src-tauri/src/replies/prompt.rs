@@ -6,7 +6,7 @@ use std::{
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{Job, parser::Reply};
+use super::{Job, context, parser::Reply};
 use crate::{
     attachments,
     collaboration,
@@ -14,8 +14,11 @@ use crate::{
     roles,
 };
 
-const PRIOR_HISTORY_LIMIT: i64 = 6;
+const PRIOR_HISTORY_LIMIT: i64 = context::RECENT_RAW_WINDOW;
 const PRIOR_MESSAGE_MAX_CHARS: usize = 500;
+const SUMMARY_PROMPT_BUDGET_CHARS: usize = 1400;
+const RECENT_HISTORY_BUDGET_CHARS: usize = 2200;
+const HANDOFF_BUDGET_CHARS: usize = 2400;
 const DISPATCHER_HANDOFF_MAX_CHARS: usize = 600;
 const TEAMMATE_HANDOFF_MAX_CHARS: usize = 400;
 
@@ -178,32 +181,70 @@ fn load_prior_lines(
     turn: i64,
     members: &[(String, String)],
 ) -> DbResult<Vec<String>> {
+    let (summary, covered_until) = match context::load_summary(tx, group_id)? {
+        Some(record) if record.covered_until_rowid < turn => (
+            Some(truncate_chars(&record.summary, SUMMARY_PROMPT_BUDGET_CHARS)),
+            record.covered_until_rowid,
+        ),
+        _ => (None, 0),
+    };
     let mut prior_query = tx.prepare(
         "SELECT coalesce(m.author_name,'用户'), m.author_id IS NOT NULL, m.text FROM messages m
          LEFT JOIN messages original ON original.id=m.reply_to
-         WHERE m.group_id=? AND coalesce(original.rowid,m.rowid)<?
+         WHERE m.group_id=? AND coalesce(original.rowid,m.rowid)<? AND m.rowid>?
          ORDER BY m.rowid DESC LIMIT ?",
     )?;
     let prior_messages: Vec<(String, bool, String)> = prior_query
-        .query_map(params![group_id, turn, PRIOR_HISTORY_LIMIT], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
+        .query_map(
+            params![group_id, turn, covered_until, PRIOR_HISTORY_LIMIT],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
         .collect::<Result<_, _>>()?;
-    let mut lines = Vec::new();
-    for (author, is_agent, text) in prior_messages.into_iter().rev() {
+    let mut recent_rev = Vec::new();
+    let mut used_chars = 0usize;
+    for (author, is_agent, text) in prior_messages {
         let cleaned = if is_agent {
             strip_dispatch_lines(&text, members)
         } else {
             text.trim().to_owned()
         };
-        if !cleaned.is_empty() {
-            lines.push(format!(
-                "{author}：{}",
-                truncate_chars(&cleaned, PRIOR_MESSAGE_MAX_CHARS)
-            ));
+        if cleaned.is_empty() {
+            continue;
         }
+        let entry = format!(
+            "{author}：{}",
+            truncate_chars(&cleaned, PRIOR_MESSAGE_MAX_CHARS)
+        );
+        let entry_chars = entry.chars().count();
+        if !recent_rev.is_empty() && used_chars + entry_chars > RECENT_HISTORY_BUDGET_CHARS {
+            break;
+        }
+        used_chars += entry_chars;
+        recent_rev.push(entry);
+    }
+    let mut lines = Vec::new();
+    if let Some(summary) = summary {
+        lines.push(format!("历史对话摘要：\n{summary}"));
+    }
+    for line in recent_rev.into_iter().rev() {
+        lines.push(line);
     }
     Ok(lines)
+}
+
+fn fit_handoff_lines(lines: Vec<String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut used_chars = 0usize;
+    for line in lines.into_iter().rev() {
+        let len = line.chars().count();
+        if !kept.is_empty() && used_chars + len > HANDOFF_BUDGET_CHARS {
+            break;
+        }
+        used_chars += len;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept
 }
 
 pub(super) fn append_collaboration_prompt(
@@ -230,11 +271,15 @@ pub(super) fn append_collaboration_prompt(
         strip_dispatch_lines,
         DISPATCHER_HANDOFF_MAX_CHARS,
     )?;
-    job.prompt.push_str(&collaboration::build_prompt_section(
+    let section = collaboration::build_prompt_section(
         &collab_ctx,
         &prior_lines,
-        &handoff_lines,
-    ));
+        &fit_handoff_lines(handoff_lines),
+    );
+    job.prompt.push_str(&section);
+    if job.group_session_resume && job.resume_input.is_none() {
+        job.resume_input = Some(section.trim().to_owned());
+    }
     Ok(())
 }
 
@@ -247,6 +292,7 @@ pub(super) fn append_standard_prompt(
         .task
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
+    let mut turn_section = String::new();
     if task.is_none() {
         let prior_lines = load_prior_lines(tx, &job.group_id, input.turn, &job.members)?;
         if !prior_lines.is_empty() {
@@ -256,16 +302,16 @@ pub(super) fn append_standard_prompt(
             }
         }
         if !input.extra_context.is_empty() {
-            job.prompt.push_str(&input.extra_context);
+            turn_section.push_str(&input.extra_context);
         }
-        writeln!(job.prompt, "\n用户需求：{}", input.request)?;
+        writeln!(turn_section, "\n用户需求：{}", input.request)?;
     } else {
         if !input.extra_context.is_empty() {
-            job.prompt.push_str(&input.extra_context);
+            turn_section.push_str(&input.extra_context);
         }
-        writeln!(job.prompt, "\n用户原始需求：{}", input.request)?;
+        writeln!(turn_section, "\n用户原始需求：{}", input.request)?;
         writeln!(
-            job.prompt,
+            turn_section,
             "{}交办给你的任务：{}",
             input.dispatcher_name,
             task.as_deref().unwrap_or_default()
@@ -300,17 +346,18 @@ pub(super) fn append_standard_prompt(
         };
         handoff_lines.push(format!("- {author}：{}", truncate_chars(&cleaned, limit)));
     }
+    let handoff_lines = fit_handoff_lines(handoff_lines);
     if !handoff_lines.is_empty() {
-        writeln!(job.prompt, "\n本轮 Bot 交接：")?;
+        writeln!(turn_section, "\n本轮 Bot 交接：")?;
         for line in handoff_lines {
-            writeln!(job.prompt, "{line}")?;
+            writeln!(turn_section, "{line}")?;
         }
     }
     if !input.targets.is_empty() {
-        writeln!(job.prompt, "\n可协作派发的 Bot：\n{}", input.targets)?;
-        job.prompt.push_str("以上是可用 Bot，不是必须安排的任务清单。仅在当前需求确实需要对应职责时派发具体任务；未派发的 Bot 不参与本轮。无需协作时直接回复，后续阶段的任务在需要交接时再派发。\n");
+        writeln!(turn_section, "\n可协作派发的 Bot：\n{}", input.targets)?;
+        turn_section.push_str("以上是可用 Bot，不是必须安排的任务清单。仅在当前需求确实需要对应职责时派发具体任务；未派发的 Bot 不参与本轮。无需协作时直接回复，后续阶段的任务在需要交接时再派发。\n");
         if job.agent_id == "planner" {
-            job.prompt.push_str("先理解用户需求和已有交付，再决定派发对象。修改文字内容不涉及绘图或素材制作时，只安排负责修改的 Bot，不派发美术；不因 Bot 在群内而为其安排等待任务。\n");
+            turn_section.push_str("先理解用户需求和已有交付，再决定派发对象。修改文字内容不涉及绘图或素材制作时，只安排负责修改的 Bot，不派发美术；不因 Bot 在群内而为其安排等待任务。\n");
         }
         let mut assigned_query = tx.prepare(
             "SELECT a.name FROM reply_jobs j
@@ -341,13 +388,17 @@ pub(super) fn append_standard_prompt(
         }
         if !assigned_names.is_empty() {
             writeln!(
-                job.prompt,
+                turn_section,
                 "本轮已安排：{}（勿重复派发）",
                 assigned_names.join("、")
             )?;
         }
-        job.prompt.push_str("根据成员职责和本轮交付选择负责人。需要交接、返工或复核时，在回复末尾附加以下 JSON 任务块，recipient 填上方完整名称，每名成员只列一次。正文无需 @。\n```agentgroup-tasks\n[{\"recipient\":\"成员名称\",\"task\":\"具体任务和交付要求\"}]\n```\n");
-        job.prompt.push_str("有新问题可交还已完成工作的负责人，处理后需要复核时派回提出问题的成员。不要重复派发相同任务。仅汇报结果时不附任务块。\n");
+        turn_section.push_str("根据成员职责和本轮交付选择负责人。需要交接、返工或复核时，在回复末尾附加以下 JSON 任务块，recipient 填上方完整名称，每名成员只列一次。正文无需 @。\n```agentgroup-tasks\n[{\"recipient\":\"成员名称\",\"task\":\"具体任务和交付要求\"}]\n```\n");
+        turn_section.push_str("有新问题可交还已完成工作的负责人，处理后需要复核时派回提出问题的成员。不要重复派发相同任务。仅汇报结果时不附任务块。\n");
+    }
+    job.prompt.push_str(&turn_section);
+    if job.group_session_resume && job.resume_input.is_none() {
+        job.resume_input = Some(turn_section.trim().to_owned());
     }
     Ok(())
 }

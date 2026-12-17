@@ -5,6 +5,7 @@ import {
   fileRefRanges,
   formatFileRef,
   groupJobStatus,
+  groupWorktreeLabel,
   isFileRefStart,
   joinProjectPath,
   messageExcerpt,
@@ -69,4 +70,21 @@ test("messageExcerpt formats image-only messages and compacts whitespace", () =>
   );
   assert.equal(messageExcerpt({ text: "第一行\n\n第二行   内容" }), "第一行 第二行 内容");
   assert.equal(messageExcerpt({ text: "1234567890" }, 6), "123456…");
+});
+
+test("groupWorktreeLabel prefers branch name and falls back to directory name", () => {
+  assert.equal(groupWorktreeLabel({}), null);
+  assert.equal(groupWorktreeLabel({ worktreePath: null, worktreeBranch: null }), null);
+  assert.equal(
+    groupWorktreeLabel({ worktreePath: "/repo/wt-a", worktreeBranch: "feat/worktree" }),
+    "feat/worktree",
+  );
+  assert.equal(
+    groupWorktreeLabel({ worktreePath: "/repo/wt-a/", worktreeBranch: null }),
+    "wt-a",
+  );
+  assert.equal(
+    groupWorktreeLabel({ worktreePath: "C:\\worktrees\\feat-b\\", worktreeBranch: "  " }),
+    "feat-b",
+  );
 });

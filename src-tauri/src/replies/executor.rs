@@ -9,6 +9,7 @@ use tauri::{AppHandle, Manager};
 use super::{ExecutionOutput, Job, queue::cancelled, session::ReplySession};
 use crate::{
     attachments,
+    cli::{AccessMode, Adapter},
     database::{Agent, Database, DbResult, WorkbenchLease},
     environment::{cli_environment, default_model},
     reply_control,
@@ -60,6 +61,47 @@ pub(crate) async fn generate_group_name(
         collaboration_id: None,
         collaboration_task_id: None,
         dispatcher_id: None,
+        access_mode: AccessMode::ReadOnly,
+        group_session_resume: false,
+        is_context_summary: false,
+    };
+    Ok(execute(app, &job).await?.text)
+}
+
+pub(super) async fn generate_context_summary(
+    app: &AppHandle,
+    terminal_id: i64,
+    group_id: &str,
+    agent: &Agent,
+    prompt: String,
+) -> DbResult<String> {
+    let directory = session_directory()?;
+    let job = Job {
+        id: terminal_id,
+        group_id: group_id.to_owned(),
+        agent_id: "assistant".to_owned(),
+        request_id: String::new(),
+        path: directory.path().to_owned(),
+        agent: Agent {
+            name: agent.name.clone(),
+            avatar: agent.avatar,
+            role: agent.role.clone(),
+            cli: agent.cli.clone(),
+            model: agent.model.clone(),
+            default_model: None,
+        },
+        members: Vec::new(),
+        prompt,
+        attachments: Vec::new(),
+        session_id: None,
+        resume_input: None,
+        resume_required: false,
+        collaboration_id: None,
+        collaboration_task_id: None,
+        dispatcher_id: None,
+        access_mode: AccessMode::ReadOnly,
+        group_session_resume: false,
+        is_context_summary: true,
     };
     Ok(execute(app, &job).await?.text)
 }
@@ -68,12 +110,39 @@ pub(super) async fn execute(
     app: &AppHandle,
     job: &Job,
 ) -> Result<ExecutionOutput, Box<dyn std::error::Error + Send + Sync>> {
+    match execute_once(app, job).await {
+        Ok(output) => Ok(output),
+        Err(error)
+            if job.group_session_resume
+                && !job.resume_required
+                && Adapter::is_invalid_session_error(&error.to_string()) =>
+        {
+            let db = app.state::<Database>();
+            let _ = db.transaction(|tx| {
+                tx.execute(
+                    "DELETE FROM group_cli_sessions WHERE group_id=? AND agent_id=? AND cli=?",
+                    (&job.group_id, &job.agent_id, &job.agent.cli),
+                )?;
+                Ok(())
+            });
+            app.state::<Terminals>().remove(job.id);
+            let fresh = job.clone_for_fresh_retry();
+            execute_once(app, &fresh).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn execute_once(
+    app: &AppHandle,
+    job: &Job,
+) -> Result<ExecutionOutput, Box<dyn std::error::Error + Send + Sync>> {
     if !job.path.is_absolute() || !job.path.is_dir() {
         return Err("项目目录不可用，请编辑项目目录".into());
     }
     let db = app.state::<Database>();
     let workbench_lease = db.acquire_workbench(&job.agent_id);
-    let cancellation = cancelled(app, job.id);
+    let cancellation = cancelled(app, job);
     tokio::pin!(cancellation);
     let environment = tokio::select! {
         biased;

@@ -16,9 +16,11 @@ use tauri::State;
 
 use crate::{attachments, group_naming, replies::ReplyQueue};
 
-pub(crate) use changes::Change;
+pub(crate) use changes::{Change, classify_agent_access_mode};
 #[cfg(test)]
-pub(crate) use changes::{apply_change, send_message, send_message_with_options};
+pub(crate) use changes::{
+    apply_change, send_message, send_message_with_access_mode, send_message_with_options,
+};
 pub(crate) use maintenance::WorkbenchLease;
 pub(crate) use mentions::mentions;
 pub(crate) use workspace::{Agent, Workspace, group_members};
@@ -49,6 +51,7 @@ impl Database {
         let tx = conn.transaction()?;
         migrations::migrate(&tx, initial_version)?;
         migrations::recover_interrupted_jobs(&tx)?;
+        crate::replies::recover_context_summaries(&tx)?;
         group_naming::recover(&tx)?;
         let active_agent_ids: HashSet<String> =
             collect_rows(&tx, "SELECT id FROM agents", [], |row| row.get(0))?
@@ -479,6 +482,7 @@ mod tests {
                         name: "Group".into(),
                         topic: "  修改首页文字  ".into(),
                         members: None,
+                        worktree: None,
                     },
                 )?;
                 let workspace = snapshot(tx, database.data_dir())?;
@@ -520,6 +524,7 @@ mod tests {
                         name: String::new(),
                         topic: "@美术 @程序 调整首页布局".into(),
                         members: Some(vec!["planner".into(), "programmer".into()]),
+                        worktree: None,
                     },
                 )?;
                 let workspace = snapshot(tx, database.data_dir())?;
@@ -758,6 +763,7 @@ mod tests {
                         name: String::new(),
                         topic: "修改首页文字".into(),
                         members: None,
+                        worktree: None,
                     },
                 )?;
                 let id = snapshot(tx, database.data_dir())?.groups[0].id.clone();
@@ -769,6 +775,7 @@ mod tests {
                         name: "修改首页文字".into(),
                         topic: "修改首页文字".into(),
                         members: Some(vec!["planner".into(), "programmer".into()]),
+                        worktree: None,
                     },
                 )?;
                 assert_eq!(
@@ -785,6 +792,7 @@ mod tests {
                         name: "自定义群名".into(),
                         topic: "修改首页文字".into(),
                         members: None,
+                        worktree: None,
                     },
                 )?;
                 assert_eq!(

@@ -212,7 +212,7 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                      WHEN j.status='failed' AND j.pause_reason='blocked' THEN 'waiting'
                      ELSE j.status END,
                 j.error,j.access_mode,j.collaboration_id,j.collaboration_task_id,
-                j.retry_count,j.retry_at,j.session_id,j.session_dir,a.cli,p.path
+                j.retry_count,j.retry_at,j.session_id,j.session_dir,a.cli,coalesce(g.worktree_path,p.path)
          FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
          JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
          ORDER BY j.id",
