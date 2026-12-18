@@ -16,10 +16,10 @@ use tauri::State;
 
 use crate::{attachments, group_naming, replies::ReplyQueue};
 
-pub(crate) use changes::{Change, classify_agent_access_mode};
+pub(crate) use changes::Change;
 #[cfg(test)]
 pub(crate) use changes::{
-    apply_change, send_message, send_message_with_access_mode, send_message_with_options,
+    apply_change, send_message, send_message_with_options,
 };
 pub(crate) use maintenance::WorkbenchLease;
 pub(crate) use mentions::mentions;

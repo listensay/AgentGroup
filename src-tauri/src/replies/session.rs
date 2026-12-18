@@ -94,7 +94,6 @@ impl<'a> ReplySession<'a> {
             self.control,
             extra_dirs,
             self.resume_id.is_some() && self.job.resume_input.is_some(),
-            self.job.access_mode,
         )?;
         if let Some(model) = model {
             command.arg("--model").arg(model);

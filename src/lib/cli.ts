@@ -6,7 +6,6 @@ export interface CliTool {
   command: CliId;
   name: string;
   mcpFormat: string;
-  supportsReadOnly?: boolean;
   supportsSessionResume?: boolean;
 }
 

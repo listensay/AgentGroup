@@ -33,8 +33,6 @@ export interface Project {
   collapsed: boolean;
 }
 
-export type AccessMode = "read_only" | "write";
-
 export type WorktreeConfig =
   | { mode: "none" }
   | { mode: "existing"; path: string }
@@ -63,7 +61,6 @@ export interface ReplyJob {
   agentId: string;
   messageId: string;
   status: "queued" | "running" | "failed" | "interrupted" | "retrying" | "waiting";
-  accessMode?: AccessMode;
   retryCount?: number;
   retryAt?: number | null;
   hasSession?: boolean;

@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import type { CliTool } from "./cli";
 import type { GitChangeScope, GitFileDiff, ProjectGitOverview } from "./git-changes";
 import type {
-  AccessMode,
   AgentCatalog,
   AgentProfile,
   Collaboration,
@@ -42,7 +41,7 @@ export type Change =
   | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[]; worktree?: WorktreeConfig }
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
-  | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null; accessMode?: AccessMode }
+  | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
   | { type: JobAction | "dismissJob"; id: number }
   | { type: "cancelCollaboration"; id: number };
 

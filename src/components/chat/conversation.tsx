@@ -253,7 +253,6 @@ function JobActivity({ job, name, avatar, model, badgeVariant, highlighted, onRe
       terminal={(stopped || retrying) && <TerminalPanel jobId={job.id} active={false} label={`${name}的终端`} />}
       metadata={<MessageMetadata name={name} model={model} badgeVariant={badgeVariant}>
         <JobStatus job={job} />
-        {job.accessMode === "read_only" && <span>只读</span>}
         {!!job.retryCount && !waiting && <span>第 {job.retryCount} 次重试</span>}
       </MessageMetadata>}
       actions={(stopped || retrying || waiting) && <div className="flex flex-wrap items-center gap-1 px-3">
@@ -667,7 +666,7 @@ export function Conversation({
           {!messages.length && <Empty className="min-h-40 gap-2"><EmptyMedia><MessageSquare aria-hidden="true" /></EmptyMedia><EmptyDescription>暂无消息</EmptyDescription></Empty>}
         </div>
       </ScrollArea>
-      <Composer {...composer} onSend={(accessMode) => { follow.current = true; return composer.onSend(accessMode); }} />
+      <Composer {...composer} onSend={() => { follow.current = true; return composer.onSend(); }} />
       <Dialog open={!!imagePreview} onOpenChange={(next) => { if (!next) setImagePreview(null); }}>
         <DialogContent className="max-w-4xl" aria-describedby={undefined}>
           {imagePreview && (

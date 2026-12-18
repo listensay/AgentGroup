@@ -14,7 +14,7 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::process::Command;
 
 use crate::{
-    cli::{self, AccessMode, Adapter, Driver},
+    cli::{self, Adapter, Driver},
     database::{Database, DbResult},
 };
 
@@ -235,7 +235,7 @@ impl Workbench {
         project: &Path,
         control: &Path,
     ) -> DbResult<()> {
-        self.for_task_with_dirs(command, project, control, &[], false, AccessMode::Write)
+        self.for_task_with_dirs(command, project, control, &[], false)
     }
 
     pub fn for_task_with_dirs(
@@ -245,17 +245,15 @@ impl Workbench {
         control: &Path,
         extra_dirs: &[&Path],
         track_input: bool,
-        access_mode: AccessMode,
     ) -> DbResult<()> {
         self.configure(command, project);
-        let effective_mode = self.adapter.effective_access_mode(access_mode);
         match self.adapter.driver {
-            Driver::Codex => self.codex_task(command, project, extra_dirs, effective_mode),
+            Driver::Codex => self.codex_task(command, project, extra_dirs),
             Driver::Claude => {
-                self.claude_task(command, project, control, extra_dirs, track_input, effective_mode)
+                self.claude_task(command, project, control, extra_dirs, track_input)
             }
             Driver::Agy => {
-                self.agy_task(command, project, control, extra_dirs, track_input, effective_mode)
+                self.agy_task(command, project, control, extra_dirs, track_input)
             }
         }
     }
@@ -265,7 +263,6 @@ impl Workbench {
         command: &mut Command,
         project: &Path,
         extra_dirs: &[&Path],
-        access_mode: AccessMode,
     ) -> DbResult<()> {
         // Trust this invocation's project without replacing member settings.
         let key = toml::Value::String(project.to_string_lossy().into_owned());
@@ -278,7 +275,7 @@ impl Workbench {
             .args(["-c", "allow_login_shell=false"])
             .arg("-c")
             .arg(format!("shell_environment_policy.set={tool_env}"));
-        self.adapter.apply_permission_args(command, access_mode);
+        self.adapter.apply_permission_args(command);
         command.arg("--add-dir").arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
@@ -293,7 +290,6 @@ impl Workbench {
         control: &Path,
         extra_dirs: &[&Path],
         track_input: bool,
-        access_mode: AccessMode,
     ) -> DbResult<()> {
         let hook = format!("{} --reply-hook {}", shell_quote(&env::current_exe()?.to_string_lossy()), shell_quote(&control.to_string_lossy()));
         let hooks: serde_json::Map<String, Value> = ["SessionStart", "Stop", "StopFailure", "Interrupt"]
@@ -313,23 +309,16 @@ impl Workbench {
             .envs(provider_env)
             .arg("--mcp-config")
             .arg(&self.mcp);
-        self.adapter.apply_permission_args(command, access_mode);
+        self.adapter.apply_permission_args(command);
         command.arg("--add-dir").arg(project);
         for dir in extra_dirs {
             command.arg("--add-dir").arg(dir);
         }
-        let settings = if access_mode == AccessMode::ReadOnly {
-            json!({
-                "hooks": hooks,
-                "sandbox": {"enabled": false}
-            })
-        } else {
-            json!({
-                "hooks": hooks,
-                "skipDangerousModePermissionPrompt": true,
-                "sandbox": {"enabled": false}
-            })
-        };
+        let settings = json!({
+            "hooks": hooks,
+            "skipDangerousModePermissionPrompt": true,
+            "sandbox": {"enabled": false}
+        });
         command.arg("--settings").arg(settings.to_string());
         Ok(())
     }
@@ -341,7 +330,6 @@ impl Workbench {
         control: &Path,
         extra_dirs: &[&Path],
         _track_input: bool,
-        access_mode: AccessMode,
     ) -> DbResult<()> {
         let workspace = self.config_dir.parent().unwrap();
         {
@@ -372,7 +360,7 @@ impl Workbench {
             atomic_write(&hook_path, &hooks.to_string())?;
         }
         command.env("AGENTGROUP_REPLY_CONTROL", control);
-        self.adapter.apply_permission_args(command, access_mode);
+        self.adapter.apply_permission_args(command);
         command
             .arg("--add-dir")
             .arg(project)

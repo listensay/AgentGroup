@@ -45,7 +45,6 @@ pub(super) struct Job {
     pub(super) dispatcher_id: Option<String>,
     pub(super) collaboration_id: Option<i64>,
     pub(super) collaboration_task_id: Option<i64>,
-    pub(super) access_mode: crate::cli::AccessMode,
     pub(super) group_session_resume: bool,
     pub(super) is_context_summary: bool,
 }
@@ -75,7 +74,6 @@ impl Job {
             dispatcher_id: self.dispatcher_id.clone(),
             collaboration_id: self.collaboration_id,
             collaboration_task_id: self.collaboration_task_id,
-            access_mode: self.access_mode,
             group_session_resume: false,
             is_context_summary: self.is_context_summary,
         }
@@ -2487,9 +2485,9 @@ mod tests {
     }
 
     #[test]
-    fn queue_enforces_path_overlap_read_concurrency_write_priority_and_worktree_isolation() -> DbResult<()> {
+    fn queue_serializes_overlapping_paths_and_isolates_worktrees() -> DbResult<()> {
         use std::sync::Arc;
-        use crate::{cli::AccessMode, database};
+        use crate::database;
 
         let root = tempfile::tempdir()?;
         let main_project = root.path().join("project");
@@ -2508,10 +2506,10 @@ mod tests {
             )?;
             tx.execute_batch(
                 "INSERT INTO chat_groups(id,project_id,name) VALUES
-                     ('g-read-1','p-main','只读群1'),
-                     ('g-read-2','p-sub','子目录只读群'),
+                     ('g-read-1','p-main','主项目群'),
+                     ('g-read-2','p-sub','子目录群'),
                      ('g-write','p-main','写入群'),
-                     ('g-read-3','p-main','后到只读群'),
+                     ('g-read-3','p-main','后续群'),
                      ('g-agy','p-main','Agy群');
                  INSERT INTO group_members(group_id,agent_id,position) VALUES
                      ('g-read-1','programmer',0),
@@ -2534,72 +2532,42 @@ mod tests {
                      ('g-wt-b','programmer',0);",
             )?;
 
-            // 1. Overlapping parent/child directories allow ReadOnly + ReadOnly concurrently.
-            database::send_message_with_access_mode(
-                tx, None, "g-read-1", "@程序 分析代码架构", &[], None, Some(AccessMode::ReadOnly),
-            )?;
-            database::send_message_with_access_mode(
-                tx, None, "g-read-2", "@程序 查看子目录实现", &[], None, Some(AccessMode::ReadOnly),
-            )?;
+            database::send_message(tx, "g-read-1", "@程序 分析代码架构")?;
             let read1 = Arc::new(claim(tx, &HashMap::new())?.unwrap());
             assert_eq!(read1.group_id, "g-read-1");
-            assert_eq!(read1.access_mode, AccessMode::ReadOnly);
 
-            // Same group must stay strictly sequential even for another ReadOnly message.
-            database::send_message_with_access_mode(
-                tx, None, "g-read-1", "@程序 再看一次模块列表", &[], None, Some(AccessMode::ReadOnly),
-            )?;
-            let read2 = Arc::new(
-                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
-                    .unwrap(),
-            );
-            assert_eq!(read2.group_id, "g-read-2");
-            assert_eq!(read2.access_mode, AccessMode::ReadOnly);
-            // Only g-read-1's second job is left now, and g-read-1 is still held -> None.
+            database::send_message(tx, "g-read-2", "@程序 查看子目录实现")?;
+            database::send_message(tx, "g-read-1", "@程序 再看一次模块列表")?;
             assert!(
                 super::queue::claim_with_pending(
                     tx,
                     None,
                     &HashMap::new(),
-                    &[read1.clone(), read2.clone()],
+                    std::slice::from_ref(&read1),
                 )?
                 .is_none()
             );
 
-            // 2. Write waiting on overlapping path blocks later ReadOnly (anti-starvation).
-            database::send_message_with_access_mode(
-                tx, None, "g-write", "@程序 修改登录逻辑", &[], None, Some(AccessMode::Write),
-            )?;
-            database::send_message_with_access_mode(
-                tx, None, "g-read-3", "@程序 评审登录逻辑", &[], None, Some(AccessMode::ReadOnly),
-            )?;
+            database::send_message(tx, "g-write", "@程序 修改登录逻辑")?;
+            database::send_message(tx, "g-read-3", "@程序 评审登录逻辑")?;
             assert!(
                 super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
                     .is_none()
             );
 
-            // 3. Agy CLI forces Write even if requested ReadOnly -> blocked against active ReadOnly.
-            database::send_message_with_access_mode(
-                tx, None, "g-agy", "@测试 只读查看代码", &[], None, Some(AccessMode::ReadOnly),
-            )?;
+            database::send_message(tx, "g-agy", "@测试 查看代码")?;
             assert!(
                 super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
                     .is_none()
             );
 
-            // 4. Separate non-overlapping Worktrees allow concurrent Write jobs even while main project is busy.
-            database::send_message_with_access_mode(
-                tx, None, "g-wt-a", "@程序 修改分支A代码", &[], None, Some(AccessMode::Write),
-            )?;
-            database::send_message_with_access_mode(
-                tx, None, "g-wt-b", "@程序 修改分支B代码", &[], None, Some(AccessMode::Write),
-            )?;
+            database::send_message(tx, "g-wt-a", "@程序 修改分支A代码")?;
+            database::send_message(tx, "g-wt-b", "@程序 修改分支B代码")?;
             let wt_job_a = Arc::new(
                 super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
                     .unwrap(),
             );
             assert_eq!(wt_job_a.group_id, "g-wt-a");
-            assert_eq!(wt_job_a.access_mode, AccessMode::Write);
             let wt_job_b = super::queue::claim_with_pending(
                 tx,
                 None,
@@ -2608,7 +2576,6 @@ mod tests {
             )?
             .unwrap();
             assert_eq!(wt_job_b.group_id, "g-wt-b");
-            assert_eq!(wt_job_b.access_mode, AccessMode::Write);
             Ok(())
         })?;
         Ok(())
@@ -2710,8 +2677,8 @@ mod tests {
     }
 
     #[test]
-    fn cross_turn_group_session_resumes_and_enforces_cli_access_mode_flags() -> DbResult<()> {
-        use crate::{cli::AccessMode, database, reply_control, workbench::Workbench};
+    fn cross_turn_group_session_resumes() -> DbResult<()> {
+        use crate::{database, reply_control, workbench::Workbench};
         use tokio::process::Command;
 
         let root = tempfile::tempdir()?;
@@ -2719,12 +2686,9 @@ mod tests {
         let first = db.transaction(|tx| {
             setup_collab_group(tx, root.path())?;
             tx.execute("UPDATE agents SET cli='claude' WHERE id='programmer'", [])?;
-            database::send_message_with_access_mode(
-                tx, None, "group", "@程序 分析项目结构", &[], None, Some(AccessMode::ReadOnly),
-            )?;
+            database::send_message(tx, "group", "@程序 分析项目结构")?;
             Ok(claim(tx, &HashMap::new())?.unwrap())
         })?;
-        assert_eq!(first.access_mode, AccessMode::ReadOnly);
         assert!(!first.group_session_resume);
         let bench = Workbench::open(root.path().join("claude"), "claude")?;
         let control = tempfile::tempdir()?;
@@ -2736,9 +2700,7 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
-        assert!(args.windows(2).any(|pair| pair == ["--permission-mode", "dontAsk"]));
-        assert!(args.contains(&"--disallowed-tools"));
-        assert!(!args.contains(&"--dangerously-skip-permissions"));
+        assert!(args.contains(&"--dangerously-skip-permissions"));
 
         reply_control::bind_session(control.path(), "grp-sess-1")?;
         session.persist_on_exit(&db)?;
@@ -2746,12 +2708,9 @@ mod tests {
         let second = db.transaction(|tx| {
             let reply = Reply::parse("分析完成".into(), &first.agent_id, &first.members)?;
             save_reply(&reply, tx, &first, None, None)?;
-            database::send_message_with_access_mode(
-                tx, None, "group", "@程序 修改首页样式", &[], None, Some(AccessMode::Write),
-            )?;
+            database::send_message(tx, "group", "@程序 修改首页样式")?;
             Ok(claim(tx, &HashMap::new())?.unwrap())
         })?;
-        assert_eq!(second.access_mode, AccessMode::Write);
         assert!(second.group_session_resume);
         assert_eq!(second.session_id.as_deref(), Some("claude:grp-sess-1"));
         assert!(second.resume_input.as_deref().unwrap().contains("修改首页样式"));
@@ -2770,16 +2729,12 @@ mod tests {
         assert!(args2.windows(2).any(|pair| pair == ["--resume", "grp-sess-1"]));
         assert_eq!(args2.last().copied(), second.resume_input.as_deref());
 
-        // Verify Codex ReadOnly uses OS-level read-only sandbox flags.
         let codex_job = db.transaction(|tx| {
             tx.execute("DELETE FROM reply_jobs", [])?;
             tx.execute("UPDATE agents SET cli='codex' WHERE id='programmer'", [])?;
-            database::send_message_with_access_mode(
-                tx, None, "group", "@程序 只读评审代码", &[], None, Some(AccessMode::ReadOnly),
-            )?;
+            database::send_message(tx, "group", "@程序 评审代码")?;
             Ok(claim(tx, &HashMap::new())?.unwrap())
         })?;
-        assert_eq!(codex_job.access_mode, AccessMode::ReadOnly);
         let codex_bench = Workbench::open(root.path().join("codex"), "codex")?;
         let codex_ctrl = tempfile::tempdir()?;
         let codex_session = ReplySession::open(&codex_job, &codex_bench, codex_ctrl.path())?;
@@ -2790,9 +2745,7 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
-        assert!(codex_args.windows(2).any(|pair| pair == ["--sandbox", "read-only"]));
-        assert!(codex_args.windows(2).any(|pair| pair == ["--ask-for-approval", "never"]));
-        assert!(!codex_args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
+        assert!(codex_args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
         Ok(())
     }
 }

@@ -10,28 +10,15 @@ use super::{
 };
 use crate::{
     attachments::{self, MAX_ATTACHMENTS_PER_MESSAGE, StagedAttachment},
-    cli::AccessMode,
     collaboration, group_naming,
     replies::ReplyQueue,
     roles::ROLES,
     worktrees::{self, PreparedWorktree, WorktreeConfig},
 };
 
-pub(crate) fn classify_agent_access_mode(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    text: &str,
-    requested: Option<AccessMode>,
-) -> DbResult<AccessMode> {
-    let cli: String = tx.query_row("SELECT cli FROM agents WHERE id=?", [agent_id], |row| {
-        row.get(0)
-    })?;
-    Ok(AccessMode::classify(&cli, text, requested))
-}
-
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn send_message(tx: &Transaction<'_>, group_id: &str, text: &str) -> DbResult<()> {
-    send_message_with_access_mode(tx, None, group_id, text, &[], None, None)
+    send_message_with_options(tx, None, group_id, text, &[], None)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -42,18 +29,6 @@ pub(crate) fn send_message_with_options(
     text: &str,
     attachments_list: &[StagedAttachment],
     quote_id: Option<&str>,
-) -> DbResult<()> {
-    send_message_with_access_mode(tx, data_dir, group_id, text, attachments_list, quote_id, None)
-}
-
-pub(crate) fn send_message_with_access_mode(
-    tx: &Transaction<'_>,
-    data_dir: Option<&Path>,
-    group_id: &str,
-    text: &str,
-    attachments_list: &[StagedAttachment],
-    quote_id: Option<&str>,
-    access_mode: Option<AccessMode>,
 ) -> DbResult<()> {
     if attachments_list.len() > MAX_ATTACHMENTS_PER_MESSAGE {
         return Err(format!("单条消息最多添加 {MAX_ATTACHMENTS_PER_MESSAGE} 张图片").into());
@@ -123,13 +98,7 @@ pub(crate) fn send_message_with_access_mode(
         }
     }
     if mentioned_ids.len() >= 2 {
-        collaboration::create_collaboration_with_access_mode(
-            tx,
-            group_id,
-            &message_id,
-            &mentioned_ids,
-            access_mode,
-        )?;
+        collaboration::create_collaboration(tx, group_id, &message_id, &mentioned_ids)?;
     } else if !collaboration::try_resume_on_user_message(
         tx,
         group_id,
@@ -151,11 +120,9 @@ pub(crate) fn send_message_with_access_mode(
                 mentioned_ids.iter().any(|target| target == id)
             };
             if addressed {
-                let resolved_mode =
-                    classify_agent_access_mode(tx, id, stored_text, access_mode)?;
                 tx.execute(
-                    "INSERT INTO reply_jobs(group_id,agent_id,message_id,access_mode) VALUES (?,?,?,?)",
-                    params![group_id, id, message_id, resolved_mode.as_str()],
+                    "INSERT INTO reply_jobs(group_id,agent_id,message_id) VALUES (?,?,?)",
+                    params![group_id, id, message_id],
                 )?;
             }
         }
@@ -269,8 +236,6 @@ pub(crate) enum Change {
         attachments: Vec<StagedAttachment>,
         #[serde(default)]
         quote_id: Option<String>,
-        #[serde(default)]
-        access_mode: Option<AccessMode>,
     },
     RetryJob {
         id: i64,
@@ -523,15 +488,13 @@ fn apply_change_with_prepared(
             text,
             attachments,
             quote_id,
-            access_mode,
-        } => send_message_with_access_mode(
+        } => send_message_with_options(
             tx,
             data_dir,
             &group_id,
             &text,
             &attachments,
             quote_id.as_deref(),
-            access_mode,
         )?,
         Change::RetryJob { id } => crate::replies::requeue(tx, id, false)?,
         Change::RestartJob { id } => crate::replies::requeue(tx, id, true)?,

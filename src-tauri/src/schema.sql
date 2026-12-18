@@ -110,7 +110,6 @@ CREATE TABLE reply_jobs (
     pause_reason TEXT CHECK (pause_reason IN ('interrupted','blocked')),
     collaboration_id INTEGER REFERENCES collaborations(id) ON DELETE CASCADE,
     collaboration_task_id INTEGER REFERENCES collaboration_tasks(id) ON DELETE CASCADE,
-    access_mode TEXT NOT NULL DEFAULT 'write' CHECK (access_mode IN ('read_only', 'write')),
     FOREIGN KEY (group_id, agent_id) REFERENCES group_members(group_id, agent_id) ON DELETE CASCADE,
     UNIQUE (message_id, agent_id)
 );

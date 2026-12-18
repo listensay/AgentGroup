@@ -6,7 +6,7 @@ import {
   type DragEvent,
   type RefObject,
 } from "react";
-import { ArrowUp, Eye, Hash, ImagePlus, Reply, X } from "lucide-react";
+import { ArrowUp, Hash, ImagePlus, Reply, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,14 +15,12 @@ import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import {
   SELF_NAME,
   messageExcerpt,
-  type AccessMode,
   type AgentCatalog,
   type Group,
   type Message,
   type PendingImage,
   type Project,
 } from "@/lib/chat";
-import { useCliTools } from "@/lib/cli";
 import { cn } from "@/lib/utils";
 import { usePendingAction } from "./dialogs";
 import { useMentionInput } from "./use-mention-input";
@@ -41,7 +39,7 @@ export interface ComposerProps {
   onAddImages: (files: File[]) => string | null;
   onRemoveImage: (id: string) => void;
   onClearQuote: () => void;
-  onSend: (accessMode?: AccessMode) => Promise<boolean>;
+  onSend: () => Promise<boolean>;
 }
 
 function isImageFile(file: File) {
@@ -66,13 +64,6 @@ export function Composer({
   const { busy, run } = usePendingAction();
   const [attachmentError, setAttachmentError] = useState("");
   const [dragging, setDragging] = useState(false);
-  const [readOnly, setReadOnly] = useState(false);
-  const cliTools = useCliTools();
-  const supportsReadOnly = group.members.some((id) => {
-    const cli = agents[id]?.cli;
-    return cli ? cliTools.some((tool) => tool.command === cli && tool.supportsReadOnly) : false;
-  });
-
   const { input, composing, insertFileTrigger, close, popoverProps } = useMentionInput({
     members: group.members, agents, draft, onDraft, composerRef, busy, project, groupId: group.id,
     onPaste: handlePaste, onEscape: replyQuote ? onClearQuote : undefined,
@@ -153,7 +144,7 @@ export function Composer({
       if ((!draft.trim() && !attachments.length) || composing.current) return;
       close();
       setAttachmentError("");
-      void run(() => onSend(readOnly && supportsReadOnly ? "read_only" : undefined));
+      void run(onSend);
       composerRef.current?.focus();
     }}>
       <Input
@@ -256,27 +247,6 @@ export function Composer({
                     onClick={insertFileTrigger}
                   >
                     <Hash className="size-[18px]" aria-hidden="true" />
-                  </InputGroupButton>
-                )}
-                {supportsReadOnly && (
-                  <InputGroupButton
-                    type="button"
-                    size={readOnly ? "sm" : "icon-sm"}
-                    variant="ghost"
-                    disabled={busy}
-                    aria-pressed={readOnly}
-                    aria-label="只读模式"
-                    title={readOnly ? "只读模式" : "切换为只读模式"}
-                    className={cn(
-                      "h-8 rounded-buttons",
-                      readOnly
-                        ? "gap-1 bg-secondary px-2 text-caption font-medium text-foreground hover:bg-secondary/80"
-                        : "size-8 text-muted-foreground hover:text-foreground",
-                    )}
-                    onClick={() => setReadOnly((current) => !current)}
-                  >
-                    <Eye className="size-[17px]" aria-hidden="true" />
-                    {readOnly && <span>只读</span>}
                   </InputGroupButton>
                 )}
               </div>

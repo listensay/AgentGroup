@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     collaboration,
-    database::{Database, DbResult, classify_agent_access_mode, group_members},
+    database::{Database, DbResult, group_members},
     git_changes::GitChangeTracker,
     terminal::Terminals,
     terminal_storage::{self, EncodedTerminalSnapshot},
@@ -85,10 +85,9 @@ pub(super) fn save_reply(
         0
     };
     for (id, task) in tasks {
-        let access_mode = classify_agent_access_mode(tx, id, task, None)?;
         tx.execute(
-            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task,access_mode) VALUES (?,?,?,?,?)",
-            params![job.group_id, id, message_id, task, access_mode.as_str()],
+            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task) VALUES (?,?,?,?)",
+            params![job.group_id, id, message_id, task],
         )?;
     }
     release_dependents(tx, job.id)?;

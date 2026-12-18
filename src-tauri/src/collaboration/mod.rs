@@ -14,7 +14,7 @@ pub(crate) use recovery::{
     recover_interrupted, try_resume_on_user_message,
 };
 pub(crate) use store::{
-    collect_handoff_lines, create_collaboration_with_access_mode, fail_job,
+    collect_handoff_lines, create_collaboration, fail_job,
     load_context, mark_task_running,
 };
 #[cfg(test)]

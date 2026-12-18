@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use super::{ExecutionOutput, Job, queue::cancelled, session::ReplySession};
 use crate::{
     attachments,
-    cli::{AccessMode, Adapter},
+    cli::Adapter,
     database::{Agent, Database, DbResult, WorkbenchLease},
     environment::{cli_environment, default_model},
     reply_control,
@@ -61,7 +61,6 @@ pub(crate) async fn generate_group_name(
         collaboration_id: None,
         collaboration_task_id: None,
         dispatcher_id: None,
-        access_mode: AccessMode::ReadOnly,
         group_session_resume: false,
         is_context_summary: false,
     };
@@ -99,7 +98,6 @@ pub(super) async fn generate_context_summary(
         collaboration_id: None,
         collaboration_task_id: None,
         dispatcher_id: None,
-        access_mode: AccessMode::ReadOnly,
         group_session_resume: false,
         is_context_summary: true,
     };

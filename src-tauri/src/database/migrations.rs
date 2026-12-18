@@ -153,12 +153,6 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
                 "ALTER TABLE chat_groups ADD COLUMN worktree_managed INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
-        if !has_column(tx, "reply_jobs", "access_mode")? {
-            tx.execute_batch(
-                "ALTER TABLE reply_jobs ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'write'
-                 CHECK (access_mode IN ('read_only', 'write'));",
-            )?;
-        }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS group_context_summaries (
                  group_id TEXT PRIMARY KEY NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,

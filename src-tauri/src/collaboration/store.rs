@@ -7,8 +7,7 @@ use super::{
     ParticipantInfo, truncate_chars,
 };
 use crate::{
-    cli::AccessMode,
-    database::{DbResult, classify_agent_access_mode},
+    database::DbResult,
     roles,
     terminal_storage::{self, EncodedTerminalSnapshot},
 };
@@ -19,16 +18,6 @@ pub(crate) fn create_collaboration(
     group_id: &str,
     request_id: &str,
     participants: &[String],
-) -> DbResult<i64> {
-    create_collaboration_with_access_mode(tx, group_id, request_id, participants, None)
-}
-
-pub(crate) fn create_collaboration_with_access_mode(
-    tx: &Transaction<'_>,
-    group_id: &str,
-    request_id: &str,
-    participants: &[String],
-    requested_access_mode: Option<AccessMode>,
 ) -> DbResult<i64> {
     let coordinator_id = participants.first().ok_or("协作至少需要两个参与 Bot")?;
     let participants_json = serde_json::to_string(participants)?;
@@ -44,23 +33,9 @@ pub(crate) fn create_collaboration_with_access_mode(
         ],
         |row| row.get(0),
     )?;
-    let request_text: String = tx
-        .query_row("SELECT text FROM messages WHERE id=?", [request_id], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .unwrap_or_default();
-    let access_mode =
-        classify_agent_access_mode(tx, coordinator_id, &request_text, requested_access_mode)?;
     tx.execute(
-        "INSERT INTO reply_jobs(group_id,agent_id,message_id,collaboration_id,access_mode) VALUES (?,?,?,?,?)",
-        params![
-            group_id,
-            coordinator_id,
-            request_id,
-            collab_id,
-            access_mode.as_str()
-        ],
+        "INSERT INTO reply_jobs(group_id,agent_id,message_id,collaboration_id) VALUES (?,?,?,?)",
+        params![group_id, coordinator_id, request_id, collab_id],
     )?;
     Ok(collab_id)
 }

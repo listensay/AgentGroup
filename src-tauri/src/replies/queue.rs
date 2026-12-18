@@ -16,7 +16,7 @@ use super::{
     },
 };
 use crate::{
-    cli::{self, AccessMode},
+    cli,
     collaboration,
     database::{Agent, Database, DbResult},
     worktrees,
@@ -135,9 +135,9 @@ pub(super) fn claim_with_pending(
     pending_release: &[Arc<Job>],
 ) -> DbResult<Option<Job>> {
     stop_blocked_jobs(tx)?;
-    let candidates: Vec<(i64, String, String, Option<String>, String, String)> = {
+    let candidates: Vec<(i64, String, String, Option<String>)> = {
         let mut query = tx.prepare(
-            "SELECT j.id, j.group_id, p.path, g.worktree_path, j.access_mode, a.cli
+            "SELECT j.id, j.group_id, p.path, g.worktree_path
              FROM reply_jobs j
              JOIN agents a ON a.id=j.agent_id
              JOIN chat_groups g ON g.id=j.group_id
@@ -154,8 +154,6 @@ pub(super) fn claim_with_pending(
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
             ))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -164,7 +162,7 @@ pub(super) fn claim_with_pending(
     let mut waiting_write_paths: Vec<PathBuf> = Vec::new();
     let mut invalidated_dependents = false;
 
-    for (id, group_id, project_path, worktree_path, raw_access_mode, cli_name) in candidates {
+    for (id, group_id, project_path, worktree_path) in candidates {
         if invalidated_dependents {
             let still_queued: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM reply_jobs WHERE id=? AND status='queued')",
@@ -190,29 +188,20 @@ pub(super) fn claim_with_pending(
                 continue;
             }
         };
-        let requested_mode = AccessMode::from_db(&raw_access_mode);
-        let access_mode = cli::adapter(&cli_name)
-            .map(|adapter| adapter.effective_access_mode(requested_mode))
-            .unwrap_or(AccessMode::Write);
+        if waiting_write_paths
+            .iter()
+            .any(|waiting| worktrees::paths_overlap(&path, waiting))
+        {
+            continue;
+        }
         let blocked_by_active = active
             .values()
             .chain(pending_release.iter())
             .any(|running_job| {
                 worktrees::paths_overlap(&path, &running_job.path)
-                    && !(access_mode == AccessMode::ReadOnly
-                        && running_job.access_mode == AccessMode::ReadOnly)
             });
         if blocked_by_active {
-            if access_mode == AccessMode::Write {
-                waiting_write_paths.push(path);
-            }
-            continue;
-        }
-        if access_mode == AccessMode::ReadOnly
-            && waiting_write_paths
-                .iter()
-                .any(|waiting| worktrees::paths_overlap(&path, waiting))
-        {
+            waiting_write_paths.push(path);
             continue;
         }
 
@@ -258,7 +247,6 @@ pub(super) fn claim_with_pending(
                     dispatcher_id: row.get(18)?,
                     collaboration_id: row.get(15)?,
                     collaboration_task_id: row.get(16)?,
-                    access_mode,
                     group_session_resume: false,
                     is_context_summary: false,
                 };

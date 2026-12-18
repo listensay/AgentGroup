@@ -14,7 +14,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { formatFileRef, groupWorktreeLabel, type AccessMode, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
+import { formatFileRef, groupWorktreeLabel, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
 import { CliTools } from "@/lib/cli";
 import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
@@ -279,7 +279,7 @@ function App() {
     });
   }
 
-  async function sendGroupMessage(groupId: string, accessMode?: AccessMode): Promise<boolean> {
+  async function sendGroupMessage(groupId: string): Promise<boolean> {
     const images = pendingImagesRef.current[groupId] ?? [];
     const quote = replyQuotes[groupId] ?? null;
     const staged: StagedAttachment[] = [];
@@ -301,7 +301,6 @@ function App() {
       text: draft,
       attachments: staged.length ? staged : undefined,
       quoteId: quote?.id ?? null,
-      accessMode,
     });
     if (ok) {
       clearGroupExtras([groupId]);
@@ -533,7 +532,7 @@ function App() {
                   onClearQuote={() => clearQuote(group.id)}
                   onQuote={(message) => quoteMessage(group.id, message)}
                   onLocateMessage={(id) => locateConversationTarget({ kind: "message", id })}
-                  onSend={(accessMode) => sendGroupMessage(group.id, accessMode)}
+                  onSend={() => sendGroupMessage(group.id)}
                   onMention={mention}
                   replyProgress={replyProgress}
                   onRetry={(id, type = "retryJob") => change({ type, id })}

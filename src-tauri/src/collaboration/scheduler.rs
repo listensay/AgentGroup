@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Transaction, params};
 
 use super::store::{load_collaboration, load_tasks, touch_collaboration};
-use crate::database::{DbResult, classify_agent_access_mode, group_members};
+use crate::database::{DbResult, group_members};
 
 pub(crate) fn schedule_next_task(
     tx: &Transaction<'_>,
@@ -66,14 +66,13 @@ pub(crate) fn schedule_next_task(
             return Ok(None);
         };
 
-        let access_mode = classify_agent_access_mode(tx, agent_id, &task.description, None)?;
         tx.execute(
             "UPDATE collaboration_tasks SET status='queued', error=NULL WHERE id=?",
             [task.id],
         )?;
         tx.execute(
-            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task,collaboration_id,collaboration_task_id,access_mode)
-             VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO reply_jobs(group_id,agent_id,message_id,task,collaboration_id,collaboration_task_id)
+             VALUES (?,?,?,?,?,?)",
             params![
                 collab.group_id,
                 agent_id,
@@ -81,7 +80,6 @@ pub(crate) fn schedule_next_task(
                 task.description,
                 collaboration_id,
                 task.id,
-                access_mode.as_str(),
             ],
         )?;
         touch_collaboration(tx, collaboration_id, "active")?;

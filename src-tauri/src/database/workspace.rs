@@ -39,7 +39,6 @@ pub(super) struct ReplyJob {
     pub(super) message_id: String,
     pub(super) status: String,
     pub(super) error: Option<String>,
-    pub(super) access_mode: String,
     pub(super) retry_count: u32,
     pub(super) retry_at: Option<i64>,
     pub(super) has_session: bool,
@@ -211,7 +210,7 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                      WHEN j.status='failed' AND j.pause_reason='interrupted' THEN 'interrupted'
                      WHEN j.status='failed' AND j.pause_reason='blocked' THEN 'waiting'
                      ELSE j.status END,
-                j.error,j.access_mode,j.collaboration_id,j.collaboration_task_id,
+                j.error,j.collaboration_id,j.collaboration_task_id,
                 j.retry_count,j.retry_at,j.session_id,j.session_dir,a.cli,coalesce(g.worktree_path,p.path)
          FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
          JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
@@ -227,11 +226,10 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     message_id: row.get(3)?,
                     status: row.get(4)?,
                     error: row.get(5)?,
-                    access_mode: row.get(6)?,
-                    collaboration_id: row.get(7)?,
-                    collaboration_task_id: row.get(8)?,
-                    retry_count: row.get(9)?,
-                    retry_at: row.get(10)?,
+                    collaboration_id: row.get(6)?,
+                    collaboration_task_id: row.get(7)?,
+                    retry_count: row.get(8)?,
+                    retry_at: row.get(9)?,
                     has_session: session.is_some(),
                     can_resume: crate::replies::session_matches(
                         &row.get::<_, String>(13)?,
