@@ -155,7 +155,10 @@ impl GitChangeTracker {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=false"])
@@ -265,6 +268,8 @@ fn read_index_oids(repo_root: &Path, paths: &[String]) -> HashMap<String, String
         return HashMap::new();
     }
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     command
         .arg("-C")
         .arg(repo_root)

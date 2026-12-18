@@ -265,7 +265,10 @@ pub(crate) fn resolve_project_or_group_dir(
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=false"])

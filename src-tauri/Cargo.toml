@@ -1,6 +1,6 @@
 [package]
 name = "agentgroup"
-version = "0.2.11"
+version = "0.2.12"
 description = "AgentGroup desktop application"
 authors = ["you"]
 edition = "2024"
