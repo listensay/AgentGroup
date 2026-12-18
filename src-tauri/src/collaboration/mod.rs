@@ -18,7 +18,7 @@ pub(crate) use store::{
     load_context, mark_task_running,
 };
 #[cfg(test)]
-pub(crate) use store::{claim_task, create_collaboration, load_tasks};
+pub(crate) use store::{claim_task, load_tasks};
 
 use crate::database::Agent;
 
