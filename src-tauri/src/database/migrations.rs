@@ -3,7 +3,7 @@ use rusqlite::{Transaction, params};
 use super::{DbResult, mentions::rewrite_draft_mentions};
 use crate::{collaboration, replies, roles, terminal_storage};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     if version > CURRENT_SCHEMA_VERSION {
@@ -222,6 +222,47 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
              WHERE status='failed' AND error IN ('上次执行已中断','执行已中断');
              PRAGMA user_version = 14;",
         )?;
+    }
+    if version > 0 && version < 15 {
+        if !has_column(tx, "agents", "collapsed")? {
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !has_column(tx, "chat_groups", "bot_id")? {
+            tx.execute_batch(
+                "CREATE TABLE chat_groups_new (
+                     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+                     project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                     bot_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                     topic TEXT NOT NULL DEFAULT '',
+                     draft TEXT NOT NULL DEFAULT '',
+                     pinned_at INTEGER,
+                     worktree_path TEXT,
+                     worktree_branch TEXT,
+                     worktree_managed INTEGER NOT NULL DEFAULT 0,
+                     CHECK ((project_id IS NULL) <> (bot_id IS NULL))
+                 );
+                 INSERT INTO chat_groups_new(
+                     id, project_id, bot_id, name, topic, draft, pinned_at,
+                     worktree_path, worktree_branch, worktree_managed
+                 )
+                 SELECT
+                     id, project_id, NULL, name, topic, draft, pinned_at,
+                     worktree_path, worktree_branch, worktree_managed
+                 FROM chat_groups;
+                 DROP TABLE chat_groups;
+                 ALTER TABLE chat_groups_new RENAME TO chat_groups;
+                 CREATE INDEX groups_in_project ON chat_groups(project_id);
+                 CREATE INDEX groups_for_bot ON chat_groups(bot_id);",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 15;")?;
+    }
+    if version > 0 && version < 16 {
+        if !has_column(tx, "agents", "enabled")? {
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 16;")?;
     }
     Ok(())
 }

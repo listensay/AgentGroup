@@ -18,6 +18,10 @@ pub(super) struct Project {
     pub(super) collapsed: bool,
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Agent {
@@ -29,6 +33,10 @@ pub(crate) struct Agent {
     pub model: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -88,7 +96,8 @@ pub(super) struct Collaboration {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Group {
     pub(super) id: String,
-    pub(super) project_id: String,
+    pub(super) project_id: Option<String>,
+    pub(super) bot_id: Option<String>,
     pub(super) name: String,
     pub(super) topic: String,
     pub(super) draft: String,
@@ -153,7 +162,7 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     )?;
     let agents = collect_rows(
         tx,
-        "SELECT id,name,role,cli,model,avatar FROM agents ORDER BY rowid",
+        "SELECT id,name,role,cli,model,avatar,collapsed,enabled FROM agents ORDER BY rowid",
         [],
         |r| {
             Ok((
@@ -165,6 +174,8 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     cli: r.get(3)?,
                     model: r.get(4)?,
                     default_model: None,
+                    collapsed: r.get(6)?,
+                    enabled: r.get(7)?,
                 },
             ))
         },
@@ -173,19 +184,20 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     .collect();
     let mut groups = collect_rows(
         tx,
-        "SELECT id,project_id,name,topic,draft,pinned_at,worktree_path,worktree_branch,worktree_managed FROM chat_groups ORDER BY pinned_at DESC,rowid DESC",
+        "SELECT id,project_id,bot_id,name,topic,draft,pinned_at,worktree_path,worktree_branch,worktree_managed FROM chat_groups ORDER BY pinned_at DESC,rowid DESC",
         [],
         |r| {
             Ok(Group {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
-                name: r.get(2)?,
-                topic: r.get(3)?,
-                draft: r.get(4)?,
-                pinned_at: r.get(5)?,
-                worktree_path: r.get(6)?,
-                worktree_branch: r.get(7)?,
-                worktree_managed: r.get(8)?,
+                bot_id: r.get(2)?,
+                name: r.get(3)?,
+                topic: r.get(4)?,
+                draft: r.get(5)?,
+                pinned_at: r.get(6)?,
+                worktree_path: r.get(7)?,
+                worktree_branch: r.get(8)?,
+                worktree_managed: r.get(9)?,
                 members: vec![],
                 jobs: vec![],
             })
@@ -213,13 +225,18 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                 j.error,j.collaboration_id,j.collaboration_task_id,
                 j.retry_count,j.retry_at,j.session_id,j.session_dir,a.cli,coalesce(g.worktree_path,p.path)
          FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
-         JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
+         JOIN chat_groups g ON g.id=j.group_id LEFT JOIN projects p ON p.id=g.project_id
          ORDER BY j.id",
         [],
         |row| {
-            let session = row.get::<_, Option<String>>(11)?;
+            let group_id = row.get::<_, String>(0)?;
+            let session = row.get::<_, Option<String>>(10)?;
+            let fallback_dir = row
+                .get::<_, Option<String>>(13)?
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| crate::worktrees::bot_chat_dir(data_dir, &group_id));
             Ok((
-                row.get::<_, String>(0)?,
+                group_id,
                 ReplyJob {
                     id: row.get(1)?,
                     agent_id: row.get(2)?,
@@ -232,10 +249,10 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     retry_at: row.get(9)?,
                     has_session: session.is_some(),
                     can_resume: crate::replies::session_matches(
-                        &row.get::<_, String>(13)?,
+                        &row.get::<_, String>(12)?,
                         session.as_deref(),
-                        row.get::<_, Option<String>>(12)?.as_deref(),
-                        Path::new(&row.get::<_, String>(14)?),
+                        row.get::<_, Option<String>>(11)?.as_deref(),
+                        &fallback_dir,
                     ),
                 },
             ))

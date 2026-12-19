@@ -1,6 +1,6 @@
 import { useRef, useState, type RefObject } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { Bot, ChevronRight, CircleAlert, CirclePause, Clock, Ellipsis, Folder, GitBranch, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
+import { Bot, ChevronRight, CircleAlert, CirclePause, Clock, Download, Ellipsis, Folder, FolderOpen, GitBranch, MessagesSquare, Pencil, Pin, PinOff, Plus, Search, Settings, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -10,7 +10,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { groupJobStatus, groupWorktreeLabel, JOB_STATUS_LABEL, type AgentCatalog, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
+import { agentsByName, groupJobStatus, groupWorktreeLabel, JOB_STATUS_LABEL, type AgentCatalog, type AgentProfile, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
+import { Avatar } from "./identity";
 
 export type Page = "chat" | "members" | "settings";
 type GroupAction = (group: Group, trigger: HTMLButtonElement) => void;
@@ -23,11 +24,18 @@ interface SidebarProps {
   selected?: string;
   page: Page;
   updateAvailable?: boolean;
+  updateVersion?: string;
+  updateBusy?: boolean;
+  onInstallUpdate?: () => void;
   onSelect: (id: string) => void;
   onSearch: (trigger: HTMLButtonElement) => void;
   onCreateProject: (trigger: HTMLButtonElement) => void;
+  onCreateBot: (trigger: HTMLButtonElement) => void;
+  onEditBot: (agentId: string, trigger: HTMLButtonElement) => void;
   onAddGroup: (projectId: string, trigger: HTMLButtonElement) => void;
   onCollapseProject: (id: string, collapsed: boolean) => void;
+  onCollapseAgent: (id: string, collapsed: boolean) => void;
+  onCreateBotChat: (agentId: string) => void;
   onEditProject: (project: Project, trigger: HTMLButtonElement) => void;
   onDeleteProject: (project: Project, trigger: HTMLButtonElement) => void;
   onPin: (id: string) => void;
@@ -43,6 +51,12 @@ interface GroupEntryProps extends Pick<SidebarProps, "onSelect" | "onPin" | "onE
 
 interface ProjectEntryProps extends Pick<SidebarProps, "selected" | "page" | "onSelect" | "onAddGroup" | "onCollapseProject" | "onEditProject" | "onDeleteProject" | "onPin" | "onEdit" | "onDelete"> {
   project: Project;
+  groups: Group[];
+}
+
+interface BotEntryProps extends Pick<SidebarProps, "selected" | "page" | "onSelect" | "onCollapseAgent" | "onCreateBotChat" | "onEditBot" | "onPin" | "onEdit" | "onDelete"> {
+  agentId: string;
+  agent: AgentProfile;
   groups: Group[];
 }
 
@@ -99,11 +113,13 @@ function GroupEntry({ group, current, onSelect, onPin, onEdit, onDelete }: Group
       openingDialog.current = true;
       action(group, trigger.current);
     }
+    const isBotChat = group.botId != null;
+    const itemLabel = isBotChat ? "会话" : "群组";
     return (
       <>
-        <Item onSelect={() => onPin(group.id)}><PinIcon aria-hidden="true" />{group.pinnedAt ? "取消置顶" : "置顶群组"}</Item>
-        <Item onSelect={() => openDialog(onEdit)}><Pencil aria-hidden="true" />编辑群组</Item>
-        <Item variant="destructive" onSelect={() => openDialog(onDelete)}><Trash2 aria-hidden="true" />删除群组</Item>
+        <Item onSelect={() => onPin(group.id)}><PinIcon aria-hidden="true" />{group.pinnedAt ? "取消置顶" : `置顶${itemLabel}`}</Item>
+        <Item onSelect={() => openDialog(onEdit)}><Pencil aria-hidden="true" />{`编辑${itemLabel}`}</Item>
+        <Item variant="destructive" onSelect={() => openDialog(onDelete)}><Trash2 aria-hidden="true" />{`删除${itemLabel}`}</Item>
       </>
     );
   }
@@ -178,7 +194,7 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
       if (open) row.current?.focus({ preventScroll: true });
       setContextOpen(open);
     }}>
-      <SidebarMenuItem className="mb-0.5">
+      <SidebarMenuItem>
         <Collapsible open={expanded} onOpenChange={(open) => onCollapseProject(project.id, !open)}>
           <ContextMenuTrigger asChild>
             <div className="group/project grid grid-cols-[minmax(0,1fr)_auto] items-center">
@@ -186,7 +202,7 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
                 <Button type="button" ref={row} variant="ghost" className="group/folder h-10 min-w-0 justify-start gap-2 rounded-nav px-2 py-1 text-left text-body-sm" data-project-id={project.id}
                   aria-label={`${expanded ? "收起" : "展开"}项目 ${project.name}`}>
                   <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-data-[state=open]/folder:rotate-90" />
-                  <Folder aria-hidden="true" className="shrink-0" />
+                  {expanded ? <FolderOpen aria-hidden="true" className="shrink-0" /> : <Folder aria-hidden="true" className="shrink-0" />}
                   <strong className="truncate font-medium">{project.name}</strong>
                   <GroupStatusMark status={collapsedStatus} />
                 </Button>
@@ -196,12 +212,14 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
             </div>
           </ContextMenuTrigger>
           <CollapsibleContent>
-            <SidebarMenu className="my-1 ml-5 w-auto gap-1 border-l border-separator pl-1">
-              {groups.map((group) => (
-                <GroupEntry key={group.id} group={group}
-                  current={page === "chat" && selected === group.id} onSelect={onSelect} onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
-              ))}
-            </SidebarMenu>
+            {groups.length > 0 && (
+              <SidebarMenu className="my-1 ml-5 w-auto gap-1 border-l border-separator pl-1">
+                {groups.map((group) => (
+                  <GroupEntry key={group.id} group={group}
+                    current={page === "chat" && selected === group.id} onSelect={onSelect} onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
+                ))}
+              </SidebarMenu>
+            )}
           </CollapsibleContent>
         </Collapsible>
       </SidebarMenuItem>
@@ -213,7 +231,70 @@ function ProjectEntry({ project, groups, selected, page, onSelect, onAddGroup, o
   );
 }
 
-export function Sidebar({ projects, groups, agents, onLocateJob, selected, page, updateAvailable, onSelect, onSearch, onCreateProject, onAddGroup, onCollapseProject, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+function BotEntry({ agentId, agent, groups, selected, page, onSelect, onCollapseAgent, onCreateBotChat, onEditBot, onPin, onEdit, onDelete }: BotEntryProps) {
+  const [contextOpen, setContextOpen] = useState(false);
+  const row = useRef<HTMLButtonElement>(null);
+  const openingDialog = useRef(false);
+  const expanded = !agent.collapsed;
+  const menuLabel = `${agent.name}的操作`;
+  const collapsedStatus = !expanded ? groupJobStatus(groups.flatMap((group) => group.jobs)) : null;
+
+  function openEditDialog() {
+    if (!row.current) return;
+    openingDialog.current = true;
+    onEditBot(agentId, row.current);
+  }
+
+  function onCloseAutoFocus(event: Event) {
+    if (openingDialog.current) {
+      event.preventDefault();
+      openingDialog.current = false;
+    }
+  }
+
+  return (
+    <ContextMenu open={contextOpen} modal={false} onOpenChange={(open) => {
+      if (open) row.current?.focus({ preventScroll: true });
+      setContextOpen(open);
+    }}>
+      <SidebarMenuItem>
+        <Collapsible open={expanded} onOpenChange={(open) => onCollapseAgent(agentId, !open)}>
+          <ContextMenuTrigger asChild>
+            <div className="group/bot-row grid grid-cols-[minmax(0,1fr)_auto] items-center">
+              <CollapsibleTrigger asChild>
+                <Button type="button" ref={row} variant="ghost" className="group/bot h-10 min-w-0 justify-start gap-2 rounded-nav px-2 py-1 text-left text-body-sm" data-bot-id={agentId}
+                  aria-label={`${expanded ? "收起" : "展开"} Bot ${agent.name}`}>
+                  <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-data-[state=open]/bot:rotate-90" />
+                  <Avatar avatar={agent.avatar} className="size-5 shrink-0 [&>svg]:size-3" />
+                  <strong className="truncate font-medium">{agent.name}</strong>
+                  <GroupStatusMark status={collapsedStatus} />
+                </Button>
+              </CollapsibleTrigger>
+              <Button type="button" variant="ghost" size="icon-sm" className="size-8 opacity-0 group-hover/bot-row:opacity-100 group-focus-within/bot-row:opacity-100 pointer-coarse:opacity-100" aria-label={`与${agent.name}新建会话`}
+                onClick={() => onCreateBotChat(agentId)}><Plus aria-hidden="true" /></Button>
+            </div>
+          </ContextMenuTrigger>
+          <CollapsibleContent>
+            {groups.length > 0 && (
+              <SidebarMenu className="my-1 ml-5 w-auto gap-1 border-l border-separator pl-1">
+                {groups.map((group) => (
+                  <GroupEntry key={group.id} group={group}
+                    current={page === "chat" && selected === group.id} onSelect={onSelect} onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
+                ))}
+              </SidebarMenu>
+            )}
+          </CollapsibleContent>
+        </Collapsible>
+      </SidebarMenuItem>
+      <ContextMenuContent aria-label={menuLabel} collisionPadding={6} loop onCloseAutoFocus={onCloseAutoFocus}>
+        <ContextMenuItem onSelect={openEditDialog}><Pencil aria-hidden="true" />编辑 Bot</ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+export function Sidebar({ projects, groups, agents, onLocateJob, selected, page, updateAvailable, updateVersion, updateBusy, onInstallUpdate, onSelect, onSearch, onCreateProject, onCreateBot, onEditBot, onAddGroup, onCollapseProject, onCollapseAgent, onCreateBotChat, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
+  const bots = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false);
   const interrupted = groups.flatMap((group) =>
     group.jobs.filter((job) => job.status === "interrupted").map((job) => ({ group, job })),
   );
@@ -262,7 +343,7 @@ export function Sidebar({ projects, groups, agents, onLocateJob, selected, page,
       </SidebarHeader>
       <SidebarContent className="gap-0 overflow-hidden">
         <ScrollArea className="min-h-0 flex-1">
-          <nav className="px-3 pt-1 pb-4" aria-label="项目">
+          <nav className="px-3 pt-1 pb-2" aria-label="项目">
             <SidebarMenu>
               {projects.map((project) => (
                 <ProjectEntry key={project.id} project={project} groups={groups.filter((group) => group.projectId === project.id)}
@@ -271,6 +352,23 @@ export function Sidebar({ projects, groups, agents, onLocateJob, selected, page,
               ))}
             </SidebarMenu>
             {!projects.length && <Empty className="p-3 md:p-3"><EmptyDescription>暂无项目</EmptyDescription></Empty>}
+          </nav>
+          <div className="mx-4 mt-2 flex min-h-9 items-center justify-between gap-2 pl-2">
+            <h2 className="font-sans text-body-sm font-semibold">Bot</h2>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="新增 Bot"
+              onClick={(event) => onCreateBot(event.currentTarget)}><Plus aria-hidden="true" /></Button>
+          </div>
+          <nav className="px-3 pt-1 pb-4" aria-label="Bot">
+            <SidebarMenu>
+              {bots.map(([agentId, agent]) => (
+                <BotEntry key={agentId} agentId={agentId} agent={agent}
+                  groups={groups.filter((group) => group.botId === agentId)}
+                  selected={selected} page={page} onSelect={onSelect}
+                  onCollapseAgent={onCollapseAgent} onCreateBotChat={onCreateBotChat} onEditBot={onEditBot}
+                  onPin={onPin} onEdit={onEdit} onDelete={onDelete} />
+              ))}
+            </SidebarMenu>
+            {!bots.length && <Empty className="p-3 md:p-3"><EmptyDescription>暂无 Bot</EmptyDescription></Empty>}
           </nav>
         </ScrollArea>
       </SidebarContent>
@@ -281,9 +379,23 @@ export function Sidebar({ projects, groups, agents, onLocateJob, selected, page,
               <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:hover:bg-sidebar-accent" aria-current={page === "members" ? "page" : undefined}
                 onClick={() => onNavigate("members")}><Bot aria-hidden="true" />Bot管理</Button>
             </SidebarMenuItem>
-            <SidebarMenuItem>
-              <Button type="button" variant="ghost" size="sm" className="w-full justify-start rounded-nav hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:hover:bg-sidebar-accent" aria-current={page === "settings" ? "page" : undefined}
-                onClick={() => onNavigate("settings")}><Settings aria-hidden="true" />设置{updateAvailable && <span className="ml-auto size-2 shrink-0 rounded-full bg-cobalt" role="img" aria-label="有新版本" />}</Button>
+            <SidebarMenuItem className="flex items-center gap-1">
+              <Button type="button" variant="ghost" size="sm" className="min-w-0 flex-1 justify-start rounded-nav hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:hover:bg-sidebar-accent" aria-current={page === "settings" ? "page" : undefined}
+                onClick={() => onNavigate("settings")}><Settings aria-hidden="true" />设置</Button>
+              {updateAvailable && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="size-8 shrink-0 rounded-nav text-cobalt hover:bg-sidebar-accent hover:text-cobalt"
+                  disabled={updateBusy}
+                  aria-label={updateBusy ? "正在更新" : (updateVersion ? `下载更新 ${updateVersion}` : "下载更新")}
+                  title={updateBusy ? "正在更新" : (updateVersion ? `下载更新 ${updateVersion}` : "下载更新")}
+                  onClick={() => (onInstallUpdate ? onInstallUpdate() : onNavigate("settings"))}
+                >
+                  {updateBusy ? <Spinner className="size-4" aria-hidden="true" /> : <Download className="size-4" aria-hidden="true" />}
+                </Button>
+              )}
             </SidebarMenuItem>
           </SidebarMenu>
         </nav>

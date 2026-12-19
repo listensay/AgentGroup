@@ -64,6 +64,8 @@ impl Job {
                 cli: self.agent.cli.clone(),
                 model: self.agent.model.clone(),
                 default_model: self.agent.default_model.clone(),
+                collapsed: self.agent.collapsed,
+                enabled: self.agent.enabled,
             },
             members: self.members.clone(),
             prompt: self.prompt.clone(),

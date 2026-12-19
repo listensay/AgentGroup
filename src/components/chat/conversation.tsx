@@ -7,8 +7,8 @@ import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
+import { ImageLightbox } from "@/components/ui/image-lightbox";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { Message as MessageRow, MessageAvatar, MessageContent, MessageFooter } from "@/components/ui/message";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -612,6 +612,11 @@ export function Conversation({
 
   return (
     <section className="chat-conversation col-start-1 row-start-2 flex min-h-0 min-w-0 flex-col bg-background text-foreground" aria-label={`${group.name}的对话`}>
+      {!entries.length ? (
+        <div role="log" aria-label="群聊消息" aria-live="polite" aria-relevant="additions text" className="flex min-h-0 flex-1 items-center justify-center px-inset py-5">
+          <Empty className="flex-none gap-2"><EmptyMedia><MessageSquare aria-hidden="true" /></EmptyMedia><EmptyDescription>暂无消息</EmptyDescription></Empty>
+        </div>
+      ) : (
       <ScrollArea className="min-h-0 flex-1" viewportProps={{ ref: logRef, onScroll: (event) => {
         const log = event.currentTarget;
         if (log.clientHeight === 0) return;
@@ -663,41 +668,26 @@ export function Conversation({
               </Fragment>
             );
           })}
-          {!messages.length && <Empty className="min-h-40 gap-2"><EmptyMedia><MessageSquare aria-hidden="true" /></EmptyMedia><EmptyDescription>暂无消息</EmptyDescription></Empty>}
         </div>
       </ScrollArea>
+      )}
       <Composer {...composer} onSend={() => { follow.current = true; return composer.onSend(); }} />
-      <Dialog open={!!imagePreview} onOpenChange={(next) => { if (!next) setImagePreview(null); }}>
-        <DialogContent className="max-w-4xl" aria-describedby={undefined}>
-          {imagePreview && (
-            <>
-              <DialogHeader>
-                <DialogTitle className="truncate text-body font-medium">{imagePreview.attachment.name}</DialogTitle>
-              </DialogHeader>
-              <div className="flex max-h-[75dvh] items-center justify-center overflow-auto rounded-sm bg-muted/50 p-2">
-                <img
-                  src={imagePreview.url}
-                  alt={imagePreview.attachment.name}
-                  className="max-h-[70dvh] max-w-full object-contain"
-                />
-              </div>
-              {imagePreview.attachment.path && (
-                <div className="flex justify-end">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => { void openPath(imagePreview.attachment.path).catch(() => undefined); }}
-                  >
-                    <ExternalLink className="size-3.5" aria-hidden="true" />
-                    外部打开
-                  </Button>
-                </div>
-              )}
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      <ImageLightbox
+        src={imagePreview?.url ?? null}
+        alt={imagePreview?.attachment.name}
+        onClose={() => setImagePreview(null)}
+        actions={imagePreview?.attachment.path ? (
+          <button
+            type="button"
+            aria-label="外部打开"
+            title="外部打开"
+            onClick={() => { void openPath(imagePreview.attachment.path).catch(() => undefined); }}
+            className="grid size-9 cursor-pointer place-items-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            <ExternalLink className="size-4" aria-hidden="true" />
+          </button>
+        ) : undefined}
+      />
     </section>
   );
 }

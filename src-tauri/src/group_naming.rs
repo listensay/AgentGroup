@@ -59,6 +59,8 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<NamingJob>> {
                     cli: row.get(5)?,
                     model: row.get(6)?,
                     default_model: None,
+                    collapsed: false,
+                    enabled: true,
                 },
             })
         },

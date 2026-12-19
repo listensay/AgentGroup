@@ -7,10 +7,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
-use tauri_plugin_opener::OpenerExt;
 use tokio::process::Command;
 
 use crate::{
@@ -371,105 +369,6 @@ impl Workbench {
         }
         Ok(())
     }
-
-    fn read_mcp(&self) -> DbResult<String> {
-        let text = fs::read_to_string(&self.mcp)?;
-        if self.adapter.driver == Driver::Agy {
-            let mut config: Value = serde_json::from_str(&text)?;
-            if let Some(servers) = config["mcpServers"].as_object_mut() {
-                servers.remove("agentgroup_reply");
-            }
-            return Ok(serde_json::to_string_pretty(&config)?);
-        }
-        if self.adapter.driver != Driver::Codex {
-            return Ok(text);
-        }
-        let mut config: toml::Table = toml::from_str(&text)?;
-        config.retain(|key, _| key == "mcp_servers");
-        Ok(toml::to_string_pretty(&config)?)
-    }
-
-    fn save_mcp(&self, text: &str) -> DbResult<()> {
-        if self.adapter.driver == Driver::Codex {
-            let mut input: toml::Table = toml::from_str(text).map_err(|_| "TOML 格式无效")?;
-            let servers = input.remove("mcp_servers").ok_or("缺少 mcp_servers 配置")?;
-            let table = servers.as_table().ok_or("mcp_servers 必须是表")?;
-            if !input.is_empty()
-                || table.contains_key("agentgroup_reply")
-                || table.values().any(|v| !v.is_table())
-            {
-                return Err("MCP 服务器配置无效".into());
-            }
-            let mut config: toml::Table = toml::from_str(&fs::read_to_string(&self.mcp)?)?;
-            config.insert("mcp_servers".into(), servers);
-            atomic_write(&self.mcp, &toml::to_string_pretty(&config)?)?;
-        } else {
-            let mut config: Value = serde_json::from_str(text).map_err(|_| "JSON 格式无效")?;
-            let servers = config["mcpServers"]
-                .as_object()
-                .ok_or("缺少 mcpServers 对象")?;
-            if config.as_object().map(|o| o.len()) != Some(1)
-                || servers.contains_key("agentgroup_reply")
-                || servers.values().any(|v| !v.is_object())
-            {
-                return Err("MCP 服务器配置无效".into());
-            }
-            if self.adapter.driver == Driver::Agy {
-                let current: Value = serde_json::from_str(&fs::read_to_string(&self.mcp)?)?;
-                if let Some(reply) = current["mcpServers"].get("agentgroup_reply") {
-                    config["mcpServers"].as_object_mut().unwrap()
-                        .insert("agentgroup_reply".into(), reply.clone());
-                }
-                atomic_write(&self.mcp, &config.to_string())?;
-            } else {
-                atomic_write(&self.mcp, text)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn login_command(&self) -> String {
-        let login = self.adapter.login;
-        if self.adapter.driver == Driver::Agy {
-            return format!("{} {login}", self.adapter.name);
-        }
-        #[cfg(not(windows))]
-        {
-            let vars: Vec<_> = self
-                .environment()
-                .iter()
-                .map(|(key, path)| {
-                    format!("{key}='{}'", path.to_string_lossy().replace('\'', "'\\''"))
-                })
-                .collect();
-            let home = self.home.to_string_lossy().replace('\'', "'\\''");
-            let invocation = format!("{} {login}", self.adapter.name);
-            format!(
-                "(cd '{home}' && env {} {})",
-                vars.join(" "),
-                invocation.trim_end()
-            )
-        }
-        #[cfg(windows)]
-        {
-            let invocation = format!("{} {login}", self.adapter.name);
-            let mut script = format!(
-                "$p = New-Object Diagnostics.ProcessStartInfo\n$p.FileName = (Get-Process -Id $PID).Path\n$p.Arguments = '-NoProfile -Command \"& {}\"'\n$p.UseShellExecute = $false\n",
-                invocation.trim_end()
-            );
-            script.push_str(&format!(
-                "$p.WorkingDirectory = '{}'\n",
-                self.home.to_string_lossy().replace('\'', "''")
-            ));
-            for (key, path) in self.environment() {
-                script.push_str(&format!(
-                    "$p.EnvironmentVariables['{key}'] = '{}'\n",
-                    path.to_string_lossy().replace('\'', "''")
-                ));
-            }
-            script + "[Diagnostics.Process]::Start($p).WaitForExit()"
-        }
-    }
 }
 
 #[cfg(test)]
@@ -492,7 +391,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), config);
             assert!(bench.config_dir.join("hooks.json").is_file());
             assert!(bench.skills.join("example/SKILL.md").is_file());
-            assert_eq!(bench.login_command(), "agy login");
             let mut models = Command::new("agy");
             bench.configure(&mut models, root.path());
             assert!(!models.as_std().get_envs().any(|(key, _)| {
@@ -579,7 +477,6 @@ mod tests {
                     assert!(servers.contains_key("agentgroup_reply"));
                     assert_eq!(servers["agentgroup_reply"]["args"], json!(["--reply-control"]));
                     assert!(native.get_envs().any(|(key, value)| key == "AGENTGROUP_REPLY_CONTROL" && value == Some(control.path().as_os_str())));
-                    assert_eq!(serde_json::from_str::<Value>(&bench.read_mcp().unwrap()).unwrap(), serde_json::from_str::<Value>(member_config).unwrap());
                     let hooks: Value = serde_json::from_str(&fs::read_to_string(bench.config_dir.join("hooks.json")).unwrap()).unwrap();
                     assert!(hooks.get("member-hook").is_some());
                     assert!(hooks["agentgroup_reply"]["PostToolUse"].is_null());
@@ -589,10 +486,6 @@ mod tests {
                     bench.for_task(&mut other, &project, other_control.path()).unwrap();
                     assert!(other.as_std().get_envs().any(|(key, value)| key == "AGENTGROUP_REPLY_CONTROL" && value == Some(other_control.path().as_os_str())));
                     assert_eq!(fs::read_to_string(&bench.mcp).unwrap(), config.to_string());
-                    bench.save_mcp(r#"{"mcpServers":{"replacement":{"command":"new-tool"}}}"#).unwrap();
-                    let saved: Value = serde_json::from_str(&fs::read_to_string(&bench.mcp).unwrap()).unwrap();
-                    assert_eq!(saved["mcpServers"]["replacement"]["command"], "new-tool");
-                    assert_eq!(saved["mcpServers"]["agentgroup_reply"], servers["agentgroup_reply"]);
                 }
             }
         }
@@ -655,48 +548,4 @@ mod tests {
             fs::remove_file(project.join("native-edit.rs")).unwrap();
         }
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkbenchSettings {
-    mcp: String,
-    login_command: String,
-}
-
-#[tauri::command]
-pub(crate) async fn get_member_workbench(
-    app: AppHandle,
-    member_id: String,
-    cli: String,
-) -> Result<WorkbenchSettings, String> {
-    let bench = Workbench::member(&app, &member_id, &cli)?;
-    Ok(WorkbenchSettings {
-        mcp: bench.read_mcp().map_err(|e| e.to_string())?,
-        login_command: bench.login_command(),
-    })
-}
-
-#[tauri::command]
-pub(crate) async fn save_member_mcp(
-    app: AppHandle,
-    member_id: String,
-    cli: String,
-    config: String,
-) -> Result<(), String> {
-    Workbench::member(&app, &member_id, &cli)?
-        .save_mcp(&config)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub(crate) async fn open_member_skills(
-    app: AppHandle,
-    member_id: String,
-    cli: String,
-) -> Result<(), String> {
-    let bench = Workbench::member(&app, &member_id, &cli)?;
-    app.opener()
-        .open_path(bench.skills.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| e.to_string())
 }

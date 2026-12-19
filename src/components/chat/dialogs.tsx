@@ -12,7 +12,6 @@ import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogT
 import { Empty, EmptyDescription } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -28,7 +27,6 @@ import {
 } from "@/lib/chat";
 import { listProjectWorktrees } from "@/lib/workspace";
 import { MemberIdentity } from "./identity";
-import { useMentionInput } from "./use-mention-input";
 
 export function usePendingAction() {
   const lock = useRef(false);
@@ -166,7 +164,7 @@ export function AddGroupMembersForm({ group, agents, onAdd, onOpenMembers }: {
   const { busy, run } = usePendingAction();
   const [query, setQuery] = useState("");
   const [members, setMembers] = useState<AgentId[]>([]);
-  const available = agentsByName(agents).filter(([id]) => id !== "assistant" && !group.members.includes(id));
+  const available = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false && !group.members.includes(id));
   const search = query.trim().toLowerCase();
   const matches = available.filter(([, agent]) => agent.name.toLowerCase().includes(search) || agent.role.toLowerCase().includes(search));
   const selected = available.filter(([id]) => members.includes(id)).map(([id]) => id);
@@ -204,43 +202,23 @@ export function AddGroupMembersForm({ group, agents, onAdd, onOpenMembers }: {
   );
 }
 
-function GroupTopicInput({ agents, members, topic, onChange, busy }: {
-  agents: AgentCatalog;
-  members: AgentId[];
-  topic: string;
-  onChange: (topic: string) => void;
-  busy: boolean;
-}) {
-  const composerRef = useRef<HTMLTextAreaElement>(null);
-  const { input, popoverProps } = useMentionInput({
-    isTopic: true, agents, members, draft: topic, onDraft: onChange, composerRef, busy,
-  });
-  return (
-    <Field>
-      <FieldLabel onClick={() => composerRef.current?.focus()}>群组需求</FieldLabel>
-      <Popover {...popoverProps}>
-        <PopoverAnchor asChild>{input}</PopoverAnchor>
-      </Popover>
-    </Field>
-  );
-}
-
 export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembers }: {
   group?: Group;
-  projectId: string;
+  projectId?: string | null;
   agents: AgentCatalog;
   roles: MemberRole[];
   onSave: (fields: GroupFields) => Promise<void>;
   onOpenMembers: () => void;
 }) {
+  const isBotChat = group?.botId != null;
   const formId = useId();
-  const available = agentsByName(agents).filter(([id]) => id !== "assistant");
+  const available = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false);
   const { busy, run } = usePendingAction();
   const [name, setName] = useState(group?.name ?? "");
   const [topic, setTopic] = useState(group?.topic ?? "");
   const [members, setMembers] = useState<AgentId[]>(() => {
     if (group) return group.members.filter((id) => id !== "assistant");
-    const defaults = roles.map(({ id }) => id).filter((id) => id !== "assistant" && agents[id]);
+    const defaults = roles.map(({ id }) => id).filter((id) => id !== "assistant" && agents[id] && agents[id].enabled !== false);
     return [...new Set([...defaults, ...available.map(([id]) => id)])];
   });
   const hasCurrentWorktree = Boolean(group?.worktreePath);
@@ -254,6 +232,10 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
   const [selectedWorktreePath, setSelectedWorktreePath] = useState("");
 
   useEffect(() => {
+    if (!projectId) {
+      setWorktreeReport(null);
+      return;
+    }
     let cancelled = false;
     void listProjectWorktrees(projectId)
       .then((report) => {
@@ -268,10 +250,10 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
   const linkedWorktrees = (worktreeReport?.worktrees ?? []).filter(
     (entry) => !entry.isMain && !entry.prunable && entry.exists,
   );
-  const showWorktreeSection = Boolean(worktreeReport?.isRepo || hasCurrentWorktree);
+  const showWorktreeSection = !isBotChat && Boolean(worktreeReport?.isRepo || hasCurrentWorktree);
   const effectiveExistingPath = selectedWorktreePath || linkedWorktrees[0]?.path || "";
   const worktreeValid = worktreeMode !== "existing" || effectiveExistingPath.trim().length > 0;
-  const canSave = (group ? name : topic).trim().length > 0 && worktreeValid;
+  const canSave = (group ? name.trim().length > 0 : members.length > 0) && worktreeValid;
 
   function buildWorktreeConfig(): WorktreeConfig | undefined {
     if (worktreeMode === "keep") return undefined;
@@ -288,8 +270,8 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
     if (!canSave) return;
     const worktree = showWorktreeSection ? buildWorktreeConfig() : undefined;
     void run(() => onSave({
-      name: (group ? name : topic).trim(),
-      topic: topic.trim(),
+      name: group ? name.trim() : "",
+      topic: group ? topic.trim() : "",
       members,
       ...(worktree ? { worktree } : {}),
     }));
@@ -299,17 +281,15 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
     <form className="grid min-w-0 gap-4" onSubmit={submit}>
       {group && (
         <Field>
-          <FieldLabel htmlFor={`${formId}-name`}>群组名称</FieldLabel>
-          <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-name`} value={name} onChange={(event) => setName(event.target.value)} placeholder="群组名称" maxLength={40} required />
+          <FieldLabel htmlFor={`${formId}-name`}>{isBotChat ? "会话名称" : "群组名称"}</FieldLabel>
+          <Input className="h-10 px-3 py-2 text-body-sm" id={`${formId}-name`} value={name} onChange={(event) => setName(event.target.value)} placeholder={isBotChat ? "会话名称" : "群组名称"} maxLength={40} required />
         </Field>
       )}
-      {group ? (
+      {group && (
         <Field>
-          <FieldLabel htmlFor={`${formId}-topic`}>群组需求</FieldLabel>
+          <FieldLabel htmlFor={`${formId}-topic`}>{isBotChat ? "会话需求" : "群组需求"}</FieldLabel>
           <Textarea className="px-3 py-2 text-body-sm" id={`${formId}-topic`} rows={3} value={topic} onChange={(event) => setTopic(event.target.value)} placeholder="需求描述" maxLength={1000} />
         </Field>
-      ) : (
-        <GroupTopicInput agents={agents} members={members} topic={topic} onChange={setTopic} busy={busy} />
       )}
       {showWorktreeSection && (
         <Field>
@@ -368,6 +348,7 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
           )}
         </Field>
       )}
+      {!isBotChat && (
       <FieldSet className="min-w-0">
         <FieldLegend variant="label">Bot</FieldLegend>
         <FieldGroup className="max-h-[min(20rem,calc(100dvh-24rem))] gap-1 overflow-y-auto p-0.5">
@@ -388,6 +369,7 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
           )}
         </FieldGroup>
       </FieldSet>
+      )}
       <DialogFooter>
         <DialogClose asChild><Button type="button" variant="cancel" size="sm">取消</Button></DialogClose>
         <Button type="submit" size="sm" disabled={busy || !canSave}>{group ? "保存" : "创建群组"}</Button>

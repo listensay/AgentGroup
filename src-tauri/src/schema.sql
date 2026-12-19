@@ -10,20 +10,25 @@ CREATE TABLE agents (
     role TEXT NOT NULL CHECK (length(trim(role)) > 0),
     cli TEXT NOT NULL DEFAULT 'codex' CHECK (length(trim(cli)) > 0),
     model TEXT,
-    avatar INTEGER CHECK (avatar BETWEEN 1 AND 100)
+    avatar INTEGER CHECK (avatar BETWEEN 1 AND 100),
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE chat_groups (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    bot_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
     topic TEXT NOT NULL DEFAULT '',
     draft TEXT NOT NULL DEFAULT '',
     pinned_at INTEGER,
     worktree_path TEXT,
     worktree_branch TEXT,
-    worktree_managed INTEGER NOT NULL DEFAULT 0
+    worktree_managed INTEGER NOT NULL DEFAULT 0,
+    CHECK ((project_id IS NULL) <> (bot_id IS NULL))
 );
 CREATE INDEX groups_in_project ON chat_groups(project_id);
+CREATE INDEX groups_for_bot ON chat_groups(bot_id);
 CREATE TABLE group_members (
     group_id TEXT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -149,4 +154,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 14;
+PRAGMA user_version = 16;

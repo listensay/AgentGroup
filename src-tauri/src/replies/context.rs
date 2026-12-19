@@ -175,6 +175,8 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<SummaryJob>> {
                             model: row.get(8)?,
                             avatar: row.get(9)?,
                             default_model: None,
+                            collapsed: false,
+                            enabled: true,
                         },
                     ))
                 },

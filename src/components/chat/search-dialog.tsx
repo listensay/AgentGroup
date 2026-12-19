@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Folder, MessageSquareText, Search } from "lucide-react";
+import { Folder, MessageSquareText, Search, X } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { DialogClose } from "@/components/ui/dialog";
 import {
   SELF_NAME,
   dayLabel,
@@ -142,7 +144,7 @@ export function SearchDialog({
   const currentGroupHits = useMemo<MessageSearchHit[]>(() => {
     if (!currentGroup) return [];
     if (effectiveScope === "all" && !terms.length) return [];
-    const projectName = projectNames.get(currentGroup.projectId) ?? "";
+    const projectName = currentGroup.projectId ? (projectNames.get(currentGroup.projectId) ?? "") : "";
     const hits: MessageSearchHit[] = [];
     for (let index = currentMessages.length - 1; index >= 0; index -= 1) {
       const message = currentMessages[index];
@@ -153,7 +155,9 @@ export function SearchDialog({
         groupId: currentGroup.id,
         groupName: currentGroup.name,
         projectId: currentGroup.projectId,
-        projectName,
+        projectName: projectName || null,
+        botId: currentGroup.botId,
+        botName: null,
         authorName: message.authorName,
         text: messageExcerpt(message, 4000),
         at: message.at,
@@ -176,7 +180,7 @@ export function SearchDialog({
 
   const matchedGroups = useMemo(() => {
     if (effectiveScope === "current") return [];
-    return groups.filter((group) => matchesTerms(`${group.name} ${projectNames.get(group.projectId) ?? ""}`, terms));
+    return groups.filter((group) => matchesTerms(`${group.name} ${group.projectId ? (projectNames.get(group.projectId) ?? "") : ""}`, terms));
   }, [effectiveScope, groups, projectNames, terms]);
 
   const hasAnyResults = currentGroupHits.length > 0
@@ -188,11 +192,12 @@ export function SearchDialog({
     <CommandDialog
       open={open}
       title="搜索项目、群组或消息"
+      showCloseButton={false}
       onOpenChange={(next) => { if (!next) onDismiss(); }}
       onCloseAutoFocus={onCloseAutoFocus}
     >
       <Command label="搜索项目、群组或消息" shouldFilter={false} loop>
-        <div className="flex min-h-14 shrink-0 items-center gap-3 border-b border-separator pr-14 pl-5 text-muted-foreground [&>svg]:size-[18px]">
+        <div className="flex min-h-14 shrink-0 items-center gap-3 border-b border-separator pr-2.5 pl-5 text-muted-foreground [&>svg]:size-[18px]">
           <Search aria-hidden="true" />
           <CommandInput
             value={query}
@@ -201,6 +206,11 @@ export function SearchDialog({
             aria-label="搜索项目、群组或消息"
             placeholder={effectiveScope === "current" ? `在「${currentGroup?.name ?? "当前群"}」中搜索消息` : "搜索项目、群组或消息"}
           />
+          <DialogClose asChild>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="关闭">
+              <X aria-hidden="true" />
+            </Button>
+          </DialogClose>
         </div>
         {currentGroup && (
           <div className="flex shrink-0 items-center gap-1.5 border-b border-separator px-4 py-2" role="tablist" aria-label="搜索范围">
@@ -283,7 +293,7 @@ export function SearchDialog({
                         <strong className="font-medium text-foreground">{hit.authorName ?? SELF_NAME}</strong>
                         {" · "}
                         {hit.groupName}
-                        {hit.projectName ? ` (${hit.projectName})` : ""}
+                        {hit.projectName || hit.botName ? ` (${hit.projectName ?? hit.botName})` : ""}
                       </span>
                       <span className="shrink-0 tabular-nums">{messageTimeText(hit.at)}</span>
                     </span>
@@ -307,7 +317,7 @@ export function SearchDialog({
                   <GroupMark />
                   <span className="flex min-w-0 flex-col gap-0.5 [&>strong]:truncate [&>strong]:text-body-sm [&>strong]:font-medium">
                     <strong>{group.name}</strong>
-                    <small className="truncate text-caption text-muted-foreground">{projectNames.get(group.projectId)}</small>
+                    <small className="truncate text-caption text-muted-foreground">{group.projectId ? projectNames.get(group.projectId) : "Bot"}</small>
                   </span>
                 </CommandItem>
               ))}

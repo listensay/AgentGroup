@@ -383,6 +383,7 @@ async fn login_shell_env(shell: &Path) -> Option<BTreeMap<OsString, OsString>> {
     parse_login_shell_env(&output.stdout)
 }
 
+#[derive(Clone)]
 pub(crate) struct CliEnvironment {
     paths: OsString,
     env: BTreeMap<OsString, OsString>,
@@ -469,6 +470,60 @@ pub(crate) async fn cli_environment() -> Result<CliEnvironment, String> {
         complete,
         agy_shell,
     })
+}
+
+fn parse_cli_version(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    for token in line.split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ')' || ch == '(') {
+        let candidate = token.trim_start_matches(['v', 'V']);
+        if let Some(first) = candidate.chars().next()
+            && first.is_ascii_digit()
+            && candidate.contains('.')
+            && candidate
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    Some(line.chars().take(32).collect())
+}
+
+async fn probe_cli_version(environment: &CliEnvironment, name: &'static str) -> Option<String> {
+    let mut command = environment.command(name).ok()?;
+    command.arg("--version");
+    let output = run_probe_command(command, Duration::from_secs(5), None)
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_cli_version(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_cli_version(&stderr)
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn detect_cli_versions() -> Result<BTreeMap<&'static str, Option<String>>, String> {
+    let environment = cli_environment().await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for adapter in cli::ADAPTERS {
+        let env_clone = environment.clone();
+        let name = adapter.name;
+        tasks.spawn(async move { (name, probe_cli_version(&env_clone, name).await) });
+    }
+    let mut report = BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok((name, version)) = result {
+            report.insert(name, version);
+        }
+    }
+    Ok(report)
 }
 
 #[tauri::command]

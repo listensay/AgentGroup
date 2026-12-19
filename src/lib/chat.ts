@@ -10,6 +10,8 @@ export interface AgentProfile {
   cli: CliId;
   model?: string | null;
   defaultModel?: string | null;
+  collapsed?: boolean;
+  enabled?: boolean;
 }
 export type AgentCatalog = Record<AgentId, AgentProfile>;
 export interface MemberRole {
@@ -170,8 +172,10 @@ export interface MessageSearchHit {
   id: string;
   groupId: string;
   groupName: string;
-  projectId: string;
-  projectName: string;
+  projectId: string | null;
+  projectName: string | null;
+  botId: string | null;
+  botName: string | null;
   authorName: string | null;
   text: string;
   at: number;
@@ -207,7 +211,8 @@ export function groupJobStatus(jobs: ReplyJob[]): GroupJobStatus {
 
 export interface Group {
   id: string;
-  projectId: string;
+  projectId: string | null;
+  botId: string | null;
   name: string;
   topic: string;
   draft: string;

@@ -38,7 +38,10 @@ export type Change =
   | { type: "saveProject"; id?: string; name: string; path: string }
   | { type: "deleteProject" | "deleteGroup" | "deleteAgent" | "selectGroup" | "pinGroup"; id: string }
   | { type: "collapseProject"; id: string; collapsed: boolean }
-  | { type: "saveGroup"; id?: string; projectId: string; name: string; topic: string; members: string[]; worktree?: WorktreeConfig }
+  | { type: "collapseAgent"; id: string; collapsed: boolean }
+  | { type: "setAgentEnabled"; id: string; enabled: boolean }
+  | { type: "createBotGroup"; agentId: string }
+  | { type: "saveGroup"; id?: string; projectId?: string | null; name: string; topic: string; members?: string[]; worktree?: WorktreeConfig }
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
   | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }

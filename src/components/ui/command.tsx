@@ -10,14 +10,16 @@ function CommandDialog({
   title = "搜索",
   children,
   onCloseAutoFocus,
+  showCloseButton,
   ...props
 }: React.ComponentProps<typeof Dialog> & {
   title?: string
   onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
+  showCloseButton?: boolean
 }) {
   return (
     <Dialog {...props}>
-      <DialogContent className="p-0 sm:p-0" bodyClassName="gap-0 overflow-hidden [&>[data-slot=command]]:min-h-0 [&>[data-slot=command]]:rounded-none" aria-describedby={undefined} onCloseAutoFocus={onCloseAutoFocus} inert={props.open === false}>
+      <DialogContent className="p-0 sm:p-0" bodyClassName="gap-0 overflow-hidden [&>[data-slot=command]]:min-h-0 [&>[data-slot=command]]:rounded-none" aria-describedby={undefined} onCloseAutoFocus={onCloseAutoFocus} showCloseButton={showCloseButton} inert={props.open === false}>
         <DialogTitle className="sr-only">{title}</DialogTitle>
         {children}
       </DialogContent>

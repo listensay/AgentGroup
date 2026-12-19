@@ -27,7 +27,7 @@ type UpdateProgress =
   | { phase: "downloading"; downloaded: number; total: number }
   | { phase: "installing" };
 
-const checkInterval = 6 * 60 * 60 * 1000;
+const checkInterval = 15 * 60 * 1000;
 
 export function useUpdates() {
   const [currentVersion, setCurrentVersion] = useState("");

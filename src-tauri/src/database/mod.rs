@@ -46,7 +46,12 @@ impl Database {
         if initial_version == 0 {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         }
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let rebuild_fk_tables = initial_version > 0 && initial_version < 15;
+        if rebuild_fk_tables {
+            conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA journal_mode = WAL;")?;
+        } else {
+            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        }
 
         let tx = conn.transaction()?;
         migrations::migrate(&tx, initial_version)?;
@@ -66,6 +71,9 @@ impl Database {
         .into_iter()
         .collect();
         tx.commit()?;
+        if rebuild_fk_tables {
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
 
         let incremental_vacuum_enabled = maintenance::ensure_incremental_auto_vacuum(&conn);
         maintenance::startup_maintenance(&conn, incremental_vacuum_enabled);
@@ -478,7 +486,7 @@ mod tests {
                     tx,
                     Change::SaveGroup {
                         id: None,
-                        project_id: "project".into(),
+                        project_id: Some("project".into()),
                         name: "Group".into(),
                         topic: "  修改首页文字  ".into(),
                         members: None,
@@ -520,7 +528,7 @@ mod tests {
                     tx,
                     Change::SaveGroup {
                         id: None,
-                        project_id: "project".into(),
+                        project_id: Some("project".into()),
                         name: String::new(),
                         topic: "@美术 @程序 调整首页布局".into(),
                         members: Some(vec!["planner".into(), "programmer".into()]),
@@ -604,6 +612,8 @@ mod tests {
                     cli: "codex".into(),
                     model: None,
                     default_model: None,
+                    collapsed: false,
+                    enabled: true,
                     avatar,
                 };
                 save_agent(tx, None, profile(Some(100)))?;
@@ -759,7 +769,7 @@ mod tests {
                     tx,
                     Change::SaveGroup {
                         id: None,
-                        project_id: "project".into(),
+                        project_id: Some("project".into()),
                         name: String::new(),
                         topic: "修改首页文字".into(),
                         members: None,
@@ -771,7 +781,7 @@ mod tests {
                     tx,
                     Change::SaveGroup {
                         id: Some(id.clone()),
-                        project_id: "project".into(),
+                        project_id: Some("project".into()),
                         name: "修改首页文字".into(),
                         topic: "修改首页文字".into(),
                         members: Some(vec!["planner".into(), "programmer".into()]),
@@ -788,7 +798,7 @@ mod tests {
                     tx,
                     Change::SaveGroup {
                         id: Some(id),
-                        project_id: "project".into(),
+                        project_id: Some("project".into()),
                         name: "自定义群名".into(),
                         topic: "修改首页文字".into(),
                         members: None,
@@ -1535,6 +1545,75 @@ mod tests {
                 assert_eq!(after_follow_up.collaborations[0].status, "cancelled");
                 assert_eq!(after_follow_up.groups[0].jobs.len(), 1);
                 assert_eq!(after_follow_up.groups[0].jobs[0].collaboration_id, None);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn bot_session_creates_single_bot_chat_and_queues_naming_on_first_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .transaction(|tx| {
+                apply_change(
+                    tx,
+                    Change::CollapseAgent {
+                        id: "programmer".into(),
+                        collapsed: true,
+                    },
+                )?;
+                let before = snapshot_raw(tx, database.data_dir())?;
+                assert!(before.agents["programmer"].collapsed);
+
+                apply_change(
+                    tx,
+                    Change::CreateBotGroup {
+                        agent_id: "programmer".into(),
+                    },
+                )?;
+                let created = snapshot_raw(tx, database.data_dir())?;
+                assert!(!created.agents["programmer"].collapsed);
+                assert_eq!(created.groups.len(), 1);
+                let session = &created.groups[0];
+                assert_eq!(session.project_id, None);
+                assert_eq!(session.bot_id.as_deref(), Some("programmer"));
+                assert_eq!(session.name, "新会话");
+                assert_eq!(session.topic, "");
+                assert_eq!(session.members, ["programmer"]);
+                assert_eq!(created.selected.as_deref(), Some(session.id.as_str()));
+
+                let reject = apply_change(
+                    tx,
+                    Change::AddGroupMembers {
+                        id: session.id.clone(),
+                        members: vec!["tester".into()],
+                    },
+                );
+                assert!(reject.is_err());
+
+                apply_change(
+                    tx,
+                    Change::SendMessage {
+                        group_id: session.id.clone(),
+                        text: "优化登录表单校验逻辑".into(),
+                        attachments: Vec::new(),
+                        quote_id: None,
+                    },
+                )?;
+                let after = snapshot_raw(tx, database.data_dir())?;
+                let updated = &after.groups[0];
+                assert_eq!(updated.name, "优化登录表单校验逻辑");
+                assert_eq!(updated.topic, "优化登录表单校验逻辑");
+                assert_eq!(updated.jobs.len(), 1);
+                assert_eq!(updated.jobs[0].agent_id, "programmer");
+                let naming_count: i64 = tx.query_row(
+                    "SELECT count(*) FROM group_naming_jobs WHERE group_id=? AND requirement=?",
+                    rusqlite::params![updated.id, "优化登录表单校验逻辑"],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(naming_count, 1);
+
                 Ok(())
             })
             .unwrap();

@@ -117,7 +117,7 @@ pub(crate) static ADAPTERS: &[CliAdapter] = &[
     },
     Adapter {
         name: "agy",
-        display_name: "Agy CLI",
+        display_name: "Antigravity CLI",
         driver: Driver::Agy,
         config: "workspace/.agents",
         mcp: "mcp_config.json",
@@ -146,7 +146,6 @@ pub(crate) fn adapter(name: &str) -> DbResult<&'static CliAdapter> {
 pub(crate) struct CliTool {
     command: &'static str,
     name: &'static str,
-    mcp_format: &'static str,
     supports_session_resume: bool,
 }
 
@@ -156,11 +155,6 @@ pub(crate) fn tools() -> Vec<CliTool> {
         .map(|adapter| CliTool {
             command: adapter.name,
             name: adapter.display_name,
-            mcp_format: if adapter.mcp.ends_with(".toml") {
-                "TOML"
-            } else {
-                "JSON"
-            },
             supports_session_resume: adapter.supports_session_resume(),
         })
         .collect()

@@ -9,6 +9,7 @@ import {
 import { ArrowUp, Hash, ImagePlus, Reply, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { ImageLightbox } from "@/components/ui/image-lightbox";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupButton } from "@/components/ui/input-group";
 import { Popover, PopoverAnchor } from "@/components/ui/popover";
@@ -63,6 +64,7 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { busy, run } = usePendingAction();
   const [attachmentError, setAttachmentError] = useState("");
+  const [previewImage, setPreviewImage] = useState<PendingImage | null>(null);
   const [dragging, setDragging] = useState(false);
   const { input, composing, insertFileTrigger, close, popoverProps } = useMentionInput({
     members: group.members, agents, draft, onDraft, composerRef, busy, project, groupId: group.id,
@@ -201,7 +203,8 @@ export function Composer({
                       src={image.previewUrl}
                       alt={image.name}
                       title={image.name}
-                      className="size-full object-cover"
+                      onClick={() => setPreviewImage(image)}
+                      className="size-full cursor-zoom-in object-cover"
                     />
                     <Button
                       type="button"
@@ -265,6 +268,11 @@ export function Composer({
           </InputGroup>
         </PopoverAnchor>
       </Popover>
+      <ImageLightbox
+        src={previewImage?.previewUrl ?? null}
+        alt={previewImage?.name}
+        onClose={() => setPreviewImage(null)}
+      />
     </form>
   );
 }

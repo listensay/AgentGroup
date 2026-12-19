@@ -6,8 +6,9 @@ import {
   ExternalLink,
   GitBranch,
   Hash,
-  RefreshCw,
 } from "lucide-react";
+
+import { RefreshIcon } from "@/components/refresh-icon";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ export interface GitChangesPanelProps {
   groupId: string;
   refreshSignal: string;
   onReferenceFile?: (relativePath: string) => void;
+  onRepoChange?: (isRepo: boolean) => void;
 }
 
 function DiffCodeView({
@@ -140,6 +142,7 @@ export function GitChangesPanel({
   groupId,
   refreshSignal,
   onReferenceFile,
+  onRepoChange,
 }: GitChangesPanelProps) {
   const [overview, setOverview] = useState<ProjectGitOverview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -351,6 +354,10 @@ export function GitChangesPanel({
     }).catch(() => undefined);
   }
 
+  useEffect(() => {
+    onRepoChange?.(Boolean(project && overview?.isRepo));
+  }, [project, overview?.isRepo, onRepoChange]);
+
   const branchLabel = overview?.branch ?? null;
   const branchTooltip = overview
     ? [
@@ -360,6 +367,10 @@ export function GitChangesPanel({
         overview.behind > 0 ? `落后 ${overview.behind}` : "",
       ].filter(Boolean).join(" ")
     : "";
+
+  if (!project || (!overview?.isRepo && !loadError)) {
+    return null;
+  }
 
   return (
     <section aria-label="Git 变更">
@@ -385,10 +396,11 @@ export function GitChangesPanel({
                   size="icon-sm"
                   className="size-7 shrink-0"
                   aria-label="刷新 Git 变更"
+                  title="刷新 Git 变更"
                   disabled={loading}
                   onClick={() => void refresh()}
                 >
-                  <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
+                  <RefreshIcon spinning={loading} />
                 </Button>
               </TooltipTrigger>
               <TooltipContent>刷新变更</TooltipContent>

@@ -160,9 +160,9 @@
   --popover-foreground: var(--foreground);
   --primary: #1447e6;
   --primary-foreground: var(--color-pure);
-  --secondary: var(--color-lilac-mist);
+  --secondary: var(--color-zinc-100);
   --secondary-foreground: var(--foreground);
-  --muted: var(--color-lilac-mist);
+  --muted: var(--color-zinc-100);
   --muted-foreground: #626262;
   --accent: var(--color-zinc-200);
   --accent-foreground: var(--foreground);
@@ -204,7 +204,7 @@
   --chat-foreground: var(--foreground);
   --chat-link: var(--color-blue-600);
   --chat-muted: var(--muted-foreground);
-  --chat-code-bg: #f4effa;
+  --chat-code-bg: var(--color-zinc-100);
 }
 
 @layer components {
@@ -296,6 +296,19 @@
     border-radius: 3px;
   }
 
+}
+
+@keyframes refresh-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-refresh-spin {
+  animation: refresh-spin 0.85s cubic-bezier(0.42, 0, 0.2, 1) infinite;
 }
 
 @layer base {

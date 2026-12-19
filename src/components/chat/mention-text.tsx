@@ -108,7 +108,11 @@ export function MentionText({
           data-mention={token.id}
           className={cn(
             "inline rounded-tags px-0.5 py-[3px] text-[14px] box-decoration-clone [line-height:inherit]",
-            own ? "bg-white text-black" : "bg-mention text-white group-data-[variant=secondary]/bubble:bg-primary",
+            own
+              ? "bg-white text-black"
+              : editing
+                ? "bg-primary text-white"
+                : "bg-mention text-white group-data-[variant=secondary]/bubble:bg-primary",
           )}
         >
           {raw}

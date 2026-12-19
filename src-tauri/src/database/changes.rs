@@ -16,6 +16,9 @@ use crate::{
     worktrees::{self, PreparedWorktree, WorktreeConfig},
 };
 
+const DEFAULT_BOT_SESSION_NAME: &str = "新会话";
+const DEFAULT_GROUP_NAME: &str = "新会话";
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn send_message(tx: &Transaction<'_>, group_id: &str, text: &str) -> DbResult<()> {
     send_message_with_options(tx, None, group_id, text, &[], None)
@@ -128,6 +131,26 @@ pub(crate) fn send_message_with_options(
         }
     }
     tx.execute("UPDATE chat_groups SET draft='' WHERE id=?", [group_id])?;
+    if !text.is_empty() {
+        let group_naming_state: Option<(Option<String>, String, String)> = tx
+            .query_row(
+                "SELECT bot_id, name, topic FROM chat_groups WHERE id=?",
+                [group_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((bot_id, current_name, current_topic)) = group_naming_state
+            && current_topic.is_empty()
+            && ((bot_id.is_some() && current_name == DEFAULT_BOT_SESSION_NAME)
+                || (bot_id.is_none() && current_name == DEFAULT_GROUP_NAME))
+        {
+            tx.execute(
+                "UPDATE chat_groups SET name=?, topic=? WHERE id=?",
+                params![text, text, group_id],
+            )?;
+            group_naming::enqueue(tx, group_id, text)?;
+        }
+    }
     Ok(())
 }
 
@@ -199,9 +222,21 @@ pub(crate) enum Change {
         id: String,
         collapsed: bool,
     },
+    CollapseAgent {
+        id: String,
+        collapsed: bool,
+    },
+    SetAgentEnabled {
+        id: String,
+        enabled: bool,
+    },
+    CreateBotGroup {
+        agent_id: String,
+    },
     SaveGroup {
         id: Option<String>,
-        project_id: String,
+        #[serde(default)]
+        project_id: Option<String>,
         #[serde(default)]
         name: String,
         topic: String,
@@ -286,6 +321,35 @@ fn apply_change_with_prepared(
             "UPDATE projects SET collapsed=? WHERE id=?",
             (collapsed, id),
         )?)?,
+        Change::CollapseAgent { id, collapsed } => changed(tx.execute(
+            "UPDATE agents SET collapsed=? WHERE id=?",
+            (collapsed, id),
+        )?)?,
+        Change::SetAgentEnabled { id, enabled } => changed(tx.execute(
+            "UPDATE agents SET enabled=? WHERE id=?",
+            (enabled, id),
+        )?)?,
+        Change::CreateBotGroup { agent_id } => {
+            if agent_id == "assistant" {
+                return Err("不能为群助手AI创建会话".into());
+            }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)",
+                [&agent_id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err("Bot 不存在".into());
+            }
+            let id: String = tx.query_row(
+                "INSERT INTO chat_groups(project_id,bot_id,name,topic) VALUES (NULL,?,?,?) RETURNING id",
+                params![&agent_id, DEFAULT_BOT_SESSION_NAME, ""],
+                |r| r.get(0),
+            )?;
+            set_members(tx, &id, std::slice::from_ref(&agent_id))?;
+            tx.execute("UPDATE agents SET collapsed=0 WHERE id=?", [&agent_id])?;
+            tx.execute("UPDATE preferences SET selected=? WHERE id=1", [&id])?;
+        }
         Change::SaveGroup {
             id,
             project_id,
@@ -296,15 +360,26 @@ fn apply_change_with_prepared(
         } => {
             let new = id.is_none();
             let topic = topic.trim();
-            if new && topic.is_empty() {
-                return Err("请输入群组需求".into());
-            }
+            let is_bot_group = if let Some(group_id) = &id {
+                tx.query_row(
+                    "SELECT bot_id IS NOT NULL FROM chat_groups WHERE id=?",
+                    [group_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .ok_or("记录已不存在")?
+            } else {
+                false
+            };
             let mut inline_prepared: Option<PreparedWorktree> = None;
-            let resolved_worktree = if let Some(pre) = prepared_worktree {
+            let resolved_worktree = if is_bot_group {
+                None
+            } else if let Some(pre) = prepared_worktree {
                 Some(pre)
             } else if let Some(config) = &worktree {
+                let project_id = project_id.as_deref().ok_or("项目不存在")?;
                 let project_path: String = tx
-                    .query_row("SELECT path FROM projects WHERE id=?", [&project_id], |r| {
+                    .query_row("SELECT path FROM projects WHERE id=?", [project_id], |r| {
                         r.get(0)
                     })
                     .optional()?
@@ -317,7 +392,7 @@ fn apply_change_with_prepared(
                 let prepared = worktrees::prepare_worktree(
                     Path::new(&project_path),
                     data_dir,
-                    &project_id,
+                    project_id,
                     hint,
                     config,
                 )?;
@@ -393,16 +468,24 @@ fn apply_change_with_prepared(
                         id
                     }
                     None => {
+                        let project_id = project_id.as_deref().ok_or("项目不存在")?;
                         let (wt_path, wt_branch, wt_managed) = match resolved_worktree {
                             Some(wt) => (wt.path.as_deref(), wt.branch.as_deref(), wt.managed),
                             None => (None, None, false),
                         };
+                        let initial_name = if !topic.is_empty() {
+                            topic
+                        } else if !name.trim().is_empty() {
+                            name.trim()
+                        } else {
+                            DEFAULT_GROUP_NAME
+                        };
                         tx.query_row(
-                            "INSERT INTO chat_groups(project_id,name,topic,worktree_path,worktree_branch,worktree_managed)
-                             VALUES (?,?,?,?,?,?) RETURNING id",
+                            "INSERT INTO chat_groups(project_id,bot_id,name,topic,worktree_path,worktree_branch,worktree_managed)
+                             VALUES (?,NULL,?,?,?,?,?) RETURNING id",
                             params![
-                                project_id.as_str(),
-                                topic,
+                                project_id,
+                                initial_name,
                                 topic,
                                 wt_path,
                                 wt_branch,
@@ -412,25 +495,30 @@ fn apply_change_with_prepared(
                         )?
                     }
                 };
-                if let Some(members) = members {
-                    set_members(tx, &id, &members)?;
-                } else if new {
-                    let mut members = collect_rows(
-                        tx,
-                        "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
-                        [],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    members.sort_by_key(|id| {
-                        ROLES.iter().position(|role| role.id == id).unwrap_or(ROLES.len())
-                    });
-                    set_members(tx, &id, &members)?;
+                if !is_bot_group {
+                    if let Some(members) = members {
+                        set_members(tx, &id, &members)?;
+                    } else if new {
+                        let mut members = collect_rows(
+                            tx,
+                            "SELECT id FROM agents WHERE id<>'assistant' ORDER BY name,id",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )?;
+                        members.sort_by_key(|id| {
+                            ROLES.iter().position(|role| role.id == id).unwrap_or(ROLES.len())
+                        });
+                        set_members(tx, &id, &members)?;
+                    }
                 }
                 if new {
-                    tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [&project_id])?;
+                    let project_id = project_id.as_deref().ok_or("项目不存在")?;
+                    tx.execute("UPDATE projects SET collapsed=0 WHERE id=?", [project_id])?;
                     tx.execute("UPDATE preferences SET selected=? WHERE id=1", [&id])?;
-                    send_message(tx, &id, topic)?;
-                    group_naming::enqueue(tx, &id, topic)?;
+                    if !topic.is_empty() {
+                        send_message(tx, &id, topic)?;
+                        group_naming::enqueue(tx, &id, topic)?;
+                    }
                 }
                 Ok(())
             })();
@@ -442,13 +530,16 @@ fn apply_change_with_prepared(
             }
         }
         Change::AddGroupMembers { id, members } => {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_groups WHERE id=?)",
-                [&id],
-                |row| row.get(0),
-            )?;
-            if !exists {
+            let bot_id: Option<Option<String>> = tx
+                .query_row("SELECT bot_id FROM chat_groups WHERE id=?", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(bot_id) = bot_id else {
                 return Err("群组已不存在".into());
+            };
+            if bot_id.is_some() {
+                return Err("Bot 会话仅支持单个 Bot".into());
             }
             let mut position: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(position),-1)+1 FROM group_members WHERE group_id=?",
@@ -542,15 +633,12 @@ pub(super) fn change_workspace(
     let prepared_worktree = match &change {
         Change::SaveGroup {
             id,
-            project_id,
+            project_id: Some(project_id),
             name,
             topic,
             worktree: Some(config),
             ..
         } => {
-            if id.is_none() && topic.trim().is_empty() {
-                return Err("请输入群组需求".into());
-            }
             let (project_path, has_running) = db.transaction(|tx| {
                 let project_path: String = tx
                     .query_row("SELECT path FROM projects WHERE id=?", [project_id], |r| {
@@ -604,6 +692,15 @@ pub(super) fn change_workspace(
                 "SELECT a.storage_name FROM message_attachments a
                  JOIN messages m ON m.id = a.message_id
                  WHERE m.group_id = ?",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?,
+            Change::DeleteAgent { id } => collect_rows(
+                tx,
+                "SELECT a.storage_name FROM message_attachments a
+                 JOIN messages m ON m.id = a.message_id
+                 JOIN chat_groups g ON g.id = m.group_id
+                 WHERE g.bot_id = ?",
                 [id],
                 |row| row.get::<_, String>(0),
             )?,

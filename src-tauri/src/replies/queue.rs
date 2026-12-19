@@ -135,13 +135,13 @@ pub(super) fn claim_with_pending(
     pending_release: &[Arc<Job>],
 ) -> DbResult<Option<Job>> {
     stop_blocked_jobs(tx)?;
-    let candidates: Vec<(i64, String, String, Option<String>)> = {
+    let candidates: Vec<(i64, String, Option<String>, Option<String>)> = {
         let mut query = tx.prepare(
             "SELECT j.id, j.group_id, p.path, g.worktree_path
              FROM reply_jobs j
              JOIN agents a ON a.id=j.agent_id
              JOIN chat_groups g ON g.id=j.group_id
-             JOIN projects p ON p.id=g.project_id
+             LEFT JOIN projects p ON p.id=g.project_id
              JOIN messages m ON m.id=j.message_id
              JOIN messages request ON request.id=coalesce(m.reply_to,m.id)
              WHERE j.status='queued'
@@ -180,12 +180,27 @@ pub(super) fn claim_with_pending(
         {
             continue;
         }
-        let path = match worktrees::resolve_execution_dir(&project_path, worktree_path.as_deref()) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                fail_queued_job(tx, id, &error)?;
-                invalidated_dependents = true;
-                continue;
+        let path = match project_path {
+            Some(project_path) => {
+                match worktrees::resolve_execution_dir(&project_path, worktree_path.as_deref()) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        fail_queued_job(tx, id, &error)?;
+                        invalidated_dependents = true;
+                        continue;
+                    }
+                }
+            }
+            None => {
+                let dir = data_dir
+                    .map(|dir| worktrees::bot_chat_dir(dir, &group_id))
+                    .unwrap_or_else(|| std::env::temp_dir().join("agentgroup-bot-chats").join(&group_id));
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    fail_queued_job(tx, id, &format!("创建会话目录失败：{error}"))?;
+                    invalidated_dependents = true;
+                    continue;
+                }
+                dir
             }
         };
         if waiting_write_paths
@@ -222,6 +237,8 @@ pub(super) fn claim_with_pending(
                     cli: row.get(4)?,
                     model: row.get(5)?,
                     default_model: None,
+                    collapsed: false,
+                    enabled: true,
                 };
                 let group_name: String = row.get(6)?;
                 let topic: String = row.get(7)?;

@@ -51,11 +51,11 @@ pub(super) fn retry_or_stop(tx: &Transaction<'_>, job: &Job, error: &str) -> DbR
         Option<String>,
         Option<String>,
         String,
-        String,
+        Option<String>,
     ) = tx.query_row(
         "SELECT j.retry_count,j.session_id,j.session_dir,a.cli,coalesce(g.worktree_path,p.path)
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id
-             JOIN chat_groups g ON g.id=j.group_id JOIN projects p ON p.id=g.project_id
+             JOIN chat_groups g ON g.id=j.group_id LEFT JOIN projects p ON p.id=g.project_id
              WHERE j.id=? AND j.status='running'",
         [job.id],
         |row| {
@@ -71,13 +71,16 @@ pub(super) fn retry_or_stop(tx: &Transaction<'_>, job: &Job, error: &str) -> DbR
     let Some(delay) = delays.get(count as usize) else {
         return stop_job_chain(tx, job, error);
     };
+    let effective_path = path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| job.path.clone());
     if cli != job.agent.cli
         || directory.is_none()
         || !session_matches(
             &cli,
             session.as_deref(),
             directory.as_deref(),
-            Path::new(&path),
+            &effective_path,
         )
     {
         return stop_job_chain(tx, job, error);

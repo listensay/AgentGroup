@@ -4,7 +4,7 @@ import { GitBranch, Menu, MessagesSquare, X } from "lucide-react";
 import { Conversation } from "@/components/chat/conversation";
 import { AddGroupMembersForm, DeleteDialog, FormDialog, GroupForm, ProjectForm, useDialogState, type GroupFields, type ProjectFields } from "@/components/chat/dialogs";
 import { GroupDetails } from "@/components/chat/group-details";
-import { MemberDirectory } from "@/components/chat/member-directory";
+import { MemberDirectory, MemberForm } from "@/components/chat/member-directory";
 import { SearchDialog } from "@/components/chat/search-dialog";
 import { Sidebar, type Page } from "@/components/chat/sidebar";
 import { PageHeader } from "@/components/page-header";
@@ -16,18 +16,18 @@ import { Empty, EmptyDescription, EmptyMedia } from "@/components/ui/empty";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { formatFileRef, groupWorktreeLabel, type AgentId, type AgentProfile, type Message, type MessageSearchHit, type PendingImage, type StagedAttachment } from "@/lib/chat";
 import type { LocateRequest, LocateTarget } from "@/lib/collaboration";
-import { CliTools } from "@/lib/cli";
+import { CliEnvironment, CliTools, useCliEnvironment } from "@/lib/cli";
 import { removeStagedAttachment, saveImageAttachment, useWorkspace } from "@/lib/workspace";
 import { useUpdates } from "@/lib/updates";
 
 type GroupDialog =
-  | { type: "group-form"; id?: string; projectId: string }
+  | { type: "group-form"; id?: string; projectId?: string | null; botId?: string | null }
   | { type: "add-group-members"; id: string }
-  | { type: "delete-group"; id: string; name: string };
+  | { type: "delete-group"; id: string; name: string; botId?: string | null };
 type ProjectDialog =
   | { type: "project-form"; id?: string }
   | { type: "delete-project"; id: string; name: string };
-type OpenDialog = GroupDialog | ProjectDialog | { type: "groups" } | { type: "search" };
+type OpenDialog = GroupDialog | ProjectDialog | { type: "bot-form"; id?: AgentId } | { type: "groups" } | { type: "search" };
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 8;
@@ -41,6 +41,7 @@ function defaultImageName(file: File) {
 function App() {
   const store = useWorkspace();
   const updates = useUpdates();
+  const cliEnvironment = useCliEnvironment();
   const { workspace, change, replyProgress } = store;
   const projects = workspace?.projects ?? [];
   const groups = workspace?.groups ?? [];
@@ -61,7 +62,7 @@ function App() {
   const pendingImagesRef = useRef(pendingImages);
   const locateNonce = useRef(0);
   const group = groups.find((entry) => entry.id === selected);
-  const currentProject = group ? projects.find((entry) => entry.id === group.projectId) : undefined;
+  const currentProject = group?.projectId ? projects.find((entry) => entry.id === group.projectId) : undefined;
   const draft = group?.draft ?? "";
   const currentAttachments = group ? (pendingImages[group.id] ?? []) : [];
   const currentQuote = group ? (replyQuotes[group.id] ?? null) : null;
@@ -141,13 +142,24 @@ function App() {
     return true;
   }
 
-  async function saveGroup(fields: GroupFields, projectId: string, id?: string) {
-    if (!await change({ type: "saveGroup", ...fields, projectId, id })) return;
+  async function saveGroup(fields: GroupFields, projectId: string | null | undefined, id?: string) {
+    if (!await change({ type: "saveGroup", ...fields, projectId: projectId ?? null, id })) return;
     if (!id) {
       dialogOpener.current = null;
       setPage("chat");
+      requestAnimationFrame(() => {
+        composerRef.current?.focus();
+      });
     }
     closeDialog("group-form");
+  }
+
+  async function createBotChat(agentId: string) {
+    if (!await change({ type: "createBotGroup", agentId })) return;
+    navigate("chat");
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+    });
   }
 
   async function saveProject(fields: ProjectFields, id?: string) {
@@ -197,6 +209,10 @@ function App() {
 
   function toggleProject(id: string, collapsed: boolean) {
     return change({ type: "collapseProject", id, collapsed });
+  }
+
+  function toggleAgent(id: string, collapsed: boolean) {
+    return change({ type: "collapseAgent", id, collapsed });
   }
 
   function saveAgent(profile: AgentProfile, id?: AgentId) {
@@ -319,7 +335,8 @@ function App() {
       locateConversationTarget({ kind: "message", id: hit.id });
       return;
     }
-    void toggleProject(hit.projectId, false);
+    if (hit.projectId) void toggleProject(hit.projectId, false);
+    if (hit.botId) void toggleAgent(hit.botId, false);
     pendingGroupLocate.current = { groupId: hit.groupId, target: { kind: "message", id: hit.id } };
     if (!await selectGroup(hit.groupId)) {
       pendingGroupLocate.current = null;
@@ -403,6 +420,11 @@ function App() {
     dialogOpener.current = movingFromSheet.current ? navigationRef.current : trigger;
     showDialog({ type: "project-form" });
   };
+  const newBot = (trigger: HTMLButtonElement) => {
+    movingFromSheet.current = navigationOpen;
+    dialogOpener.current = movingFromSheet.current ? navigationRef.current : trigger;
+    showDialog({ type: "bot-form" });
+  };
   const newGroup = (projectId: string, trigger: HTMLButtonElement) => openGroupDialog({ type: "group-form", projectId }, trigger);
   const sidebar = (
     <Sidebar
@@ -411,6 +433,15 @@ function App() {
       selected={selected}
       page={page}
       updateAvailable={updates.report?.available}
+      updateVersion={updates.report?.latest?.tag}
+      updateBusy={updates.progress != null}
+      onInstallUpdate={() => {
+        if (updates.report?.asset) {
+          void updates.install();
+        } else {
+          navigate("settings");
+        }
+      }}
       onSelect={selectGroup}
       agents={agents}
       onLocateJob={async (source, id) => {
@@ -420,7 +451,8 @@ function App() {
           locateConversationTarget(target);
           return;
         }
-        void toggleProject(source.projectId, false);
+        if (source.projectId) void toggleProject(source.projectId, false);
+        if (source.botId) void toggleAgent(source.botId, false);
         pendingGroupLocate.current = { groupId: source.id, target };
         if (!await selectGroup(source.id)) pendingGroupLocate.current = null;
       }}
@@ -430,8 +462,16 @@ function App() {
         showDialog({ type: "search" });
       }}
       onCreateProject={newProject}
+      onCreateBot={newBot}
+      onEditBot={(id, trigger) => {
+        movingFromSheet.current = navigationOpen;
+        dialogOpener.current = movingFromSheet.current ? navigationRef.current : trigger;
+        showDialog({ type: "bot-form", id });
+      }}
       onAddGroup={newGroup}
       onCollapseProject={toggleProject}
+      onCollapseAgent={toggleAgent}
+      onCreateBotChat={(agentId) => { void createBotChat(agentId); }}
       onEditProject={(project, trigger) => {
         movingFromSheet.current = navigationOpen;
         dialogOpener.current = movingFromSheet.current ? navigationRef.current : trigger;
@@ -443,8 +483,8 @@ function App() {
         showDialog({ type: "delete-project", id: project.id, name: project.name });
       }}
       onPin={(id) => void change({ type: "pinGroup", id })}
-      onEdit={({ id, projectId }, trigger) => openGroupDialog({ type: "group-form", id, projectId }, trigger)}
-      onDelete={({ id, name }, trigger) => openGroupDialog({ type: "delete-group", id, name }, trigger)}
+      onEdit={({ id, projectId, botId }, trigger) => openGroupDialog({ type: "group-form", id, projectId, botId }, trigger)}
+      onDelete={({ id, name, botId }, trigger) => openGroupDialog({ type: "delete-group", id, name, botId }, trigger)}
       onNavigate={navigate}
     />
   );
@@ -479,6 +519,7 @@ function App() {
 
   return (
     <CliTools value={workspace.cliTools ?? []}>
+    <CliEnvironment value={cliEnvironment}>
     <Sheet open={navigationOpen} onOpenChange={(open) => changeSheet("groups", open)}>
       {store.error && <div role="alert" className="fixed inset-x-4 top-3 z-[70] mx-auto flex w-fit max-w-[90vw] items-center gap-3 rounded-md border border-destructive bg-popover px-4 py-2 text-body-sm text-destructive">
         <span className="wrap-anywhere">{store.error}</span><Button type="button" size="icon-sm" variant="ghost" aria-label="关闭提示" onClick={store.clearError}><X /></Button>
@@ -488,12 +529,19 @@ function App() {
         <main className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1" ref={mainRef} tabIndex={-1}>
           {page === "settings" && (
             <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1 bg-card text-body-sm">
-              <SettingsPage navigation={navigation} updates={updates} />
+              <SettingsPage navigation={navigation} updates={updates} cliEnvironment={cliEnvironment} />
             </div>
           )}
           {page === "members" && (
             <div className="grid min-h-0 min-w-0 grid-cols-1 grid-rows-1 bg-card text-body-sm">
-              <MemberDirectory agents={agents} roles={workspace.roles} navigation={navigation} onSave={saveAgent} onDelete={(id) => change({ type: "deleteAgent", id })} />
+              <MemberDirectory
+                agents={agents}
+                roles={workspace.roles}
+                navigation={navigation}
+                onSave={saveAgent}
+                onToggleEnabled={(id, enabled) => change({ type: "setAgentEnabled", id, enabled })}
+                onDelete={(id) => change({ type: "deleteAgent", id })}
+              />
             </div>
           )}
           <div
@@ -570,7 +618,8 @@ function App() {
         onDismiss={() => closeDialog("search")}
         onCloseAutoFocus={restoreDialogFocus}
         onSelectGroup={(result) => {
-          toggleProject(result.projectId, false);
+          if (result.projectId) void toggleProject(result.projectId, false);
+          if (result.botId) void toggleAgent(result.botId, false);
           dialogOpener.current = null;
           selectGroup(result.id);
         }}
@@ -582,6 +631,14 @@ function App() {
         }}
         onSelectMessage={(hit) => { void selectSearchMessage(hit); }}
       />
+      {dialog?.type === "bot-form" && (
+        <FormDialog key={dialog.id ?? "new-bot"} open={dialog.open} title={dialog.id ? "编辑 Bot" : "新增 Bot"}
+          onDismiss={() => closeDialog("bot-form")} onCloseAutoFocus={restoreDialogFocus}>
+          <MemberForm agents={agents} id={dialog.id} preset={workspace.roles.find((role) => role.id === dialog.id)} onSave={async (profile) => {
+            if (await saveAgent(profile, dialog.id)) closeDialog("bot-form");
+          }} />
+        </FormDialog>
+      )}
       {dialog?.type === "project-form" && (
         <FormDialog key={dialog.id ?? "new-project"} open={dialog.open} title={targetProject ? "编辑项目" : "新建项目"}
           onDismiss={() => closeDialog("project-form")} onCloseAutoFocus={restoreDialogFocus}>
@@ -595,14 +652,14 @@ function App() {
         </DeleteDialog>
       )}
       {dialog?.type === "group-form" && (
-        <FormDialog key={dialog.id ?? "new-group"} open={dialog.open} title={targetGroup ? "编辑群组" : "新建群组"}
+        <FormDialog key={dialog.id ?? "new-group"} open={dialog.open} title={targetGroup ? (dialog.botId ? "编辑会话" : "编辑群组") : "新建群组"}
           onDismiss={() => closeDialog("group-form")} onCloseAutoFocus={restoreDialogFocus}>
           <GroupForm group={targetGroup} projectId={dialog.projectId} agents={agents} roles={workspace.roles} onSave={(fields) => saveGroup(fields, dialog.projectId, dialog.id)}
             onOpenMembers={() => { dialogOpener.current = null; navigate("members"); }} />
         </FormDialog>
       )}
       {dialog?.type === "delete-group" && (
-        <DeleteDialog open={dialog.open} title="删除群组" onDismiss={() => closeDialog("delete-group")}
+        <DeleteDialog open={dialog.open} title={dialog.botId ? "删除会话" : "删除群组"} onDismiss={() => closeDialog("delete-group")}
           onCloseAutoFocus={restoreDialogFocus} onConfirm={() => deleteRecord("deleteGroup", dialog.id)}>
           删除「{dialog.name}」及其聊天记录？
         </DeleteDialog>
@@ -615,6 +672,7 @@ function App() {
         </FormDialog>
       )}
     </Sheet>
+    </CliEnvironment>
     </CliTools>
   );
 }

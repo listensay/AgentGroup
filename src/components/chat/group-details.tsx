@@ -397,6 +397,7 @@ export function GroupDetails({
   const gitRefreshSignal = `${messages.length}:${group.jobs.map((job) => `${job.id}:${job.status}`).join(",")}`;
   const [selectedCollaborationId, setSelectedCollaborationId] = useState<number | null>(null);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [isGitRepo, setIsGitRepo] = useState(false);
   const { busy: cancelling, run: runCancel } = usePendingAction();
 
   useEffect(() => {
@@ -481,10 +482,15 @@ export function GroupDetails({
     }
   }
 
+  const showCollaboration = Boolean(activeCollaboration && summary);
+  const showGitSeparator = showCollaboration && Boolean(project) && isGitRepo;
+  const showBotSeparator = showCollaboration || (Boolean(project) && isGitRepo);
+
   return (
     <>
       <ScrollArea className="h-full min-h-0 select-none">
-        <div className="space-y-5 px-4 pb-5 xl:px-5">
+        <div className={cn("space-y-5 px-4 pb-5 xl:px-5", !showCollaboration && "pt-4")}>
+          {showCollaboration && activeCollaboration && summary && (
           <section aria-label="当前协作进度">
             <div data-tauri-drag-region="deep" className="-mx-4 flex items-center justify-between gap-2 px-4 pt-4 pb-3 xl:-mx-5 xl:px-5">
               <h2 className="font-sans text-[14px] font-semibold leading-5 text-foreground">当前协作进度</h2>
@@ -498,10 +504,7 @@ export function GroupDetails({
               )}
             </div>
 
-            {!activeCollaboration || !summary ? (
-              <p className="text-[14px] leading-5 text-muted-foreground">暂无协作任务</p>
-            ) : (
-              <div className="space-y-3">
+            <div className="space-y-3">
                 {collaborations.length > 1 && (
                   <div className="flex items-center justify-between gap-2 rounded-nav border border-border bg-secondary/40 px-2.5 py-1.5">
                     <span className="text-[12px] tabular-nums text-muted-foreground">
@@ -674,30 +677,37 @@ export function GroupDetails({
                   </ol>
                 )}
               </div>
-            )}
           </section>
+          )}
 
-          <Separator />
+          {project && (
+            <>
+              {showGitSeparator && <Separator />}
 
-          <GitChangesPanel
-            project={project}
-            groupId={group.id}
-            refreshSignal={gitRefreshSignal}
-            onReferenceFile={onReferenceFile}
-          />
+              <GitChangesPanel
+                project={project}
+                groupId={group.id}
+                refreshSignal={gitRefreshSignal}
+                onReferenceFile={onReferenceFile}
+                onRepoChange={setIsGitRepo}
+              />
+            </>
+          )}
 
-          <Separator />
+          {showBotSeparator && <Separator />}
 
-          <section aria-label="群组 Bot">
+          <section aria-label={group.botId ? "Bot" : "群组 Bot"}>
             <div className="flex items-center justify-between gap-2">
-              <h2 className="font-sans text-[14px] font-semibold leading-5 text-foreground">群组 Bot</h2>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button type="button" variant="ghost" size="icon-sm" aria-label="添加 Bot"
-                    onClick={(event) => onAddMembers(event.currentTarget)}><Plus aria-hidden="true" /></Button>
-                </TooltipTrigger>
-                <TooltipContent>添加 Bot</TooltipContent>
-              </Tooltip>
+              <h2 className="font-sans text-[14px] font-semibold leading-5 text-foreground">{group.botId ? "Bot" : "群组 Bot"}</h2>
+              {!group.botId && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label="添加 Bot"
+                      onClick={(event) => onAddMembers(event.currentTarget)}><Plus aria-hidden="true" /></Button>
+                  </TooltipTrigger>
+                  <TooltipContent>添加 Bot</TooltipContent>
+                </Tooltip>
+              )}
             </div>
             <ul className="-mx-1.5 mt-3 grid gap-1 [&_strong]:text-[14px]">
               {group.members.map((id) => {

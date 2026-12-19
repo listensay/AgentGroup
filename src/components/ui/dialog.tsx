@@ -22,7 +22,7 @@ const dialogContentStyles = cn(
   dialogAnimation, dialogFade, "data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95",
 );
 
-function DialogContent({ className, children, bodyClassName, ...props }: ComponentProps<typeof DialogPrimitive.Content> & { bodyClassName?: string }) {
+function DialogContent({ className, children, bodyClassName, showCloseButton = true, ...props }: ComponentProps<typeof DialogPrimitive.Content> & { bodyClassName?: string; showCloseButton?: boolean }) {
   return (
     <DialogPrimitive.Portal>
       <DialogOverlay />
@@ -30,11 +30,13 @@ function DialogContent({ className, children, bodyClassName, ...props }: Compone
         <div className={cn("flex min-h-0 flex-auto flex-col gap-5 overflow-x-hidden overflow-y-auto overscroll-contain [&>form]:shrink-0 [&>[data-slot=dialog-header]]:shrink-0", bodyClassName)}>
           {children}
         </div>
-        <DialogClose asChild>
-          <Button type="button" variant="ghost" size="icon-sm" className="absolute right-3 top-4" aria-label="关闭">
-            <X aria-hidden="true" />
-          </Button>
-        </DialogClose>
+        {showCloseButton && (
+          <DialogClose asChild>
+            <Button type="button" variant="ghost" size="icon-sm" className="absolute right-3 top-4" aria-label="关闭">
+              <X aria-hidden="true" />
+            </Button>
+          </DialogClose>
+        )}
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
   );

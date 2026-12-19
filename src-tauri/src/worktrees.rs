@@ -209,6 +209,10 @@ pub(crate) fn resolve_execution_dir(
     Ok(normalize_lock_path(project))
 }
 
+pub(crate) fn bot_chat_dir(data_dir: &Path, group_id: &str) -> PathBuf {
+    data_dir.join("bot-chats").join(group_id)
+}
+
 #[allow(dead_code)]
 pub(crate) fn resolve_group_execution_dir(
     tx: &Transaction<'_>,

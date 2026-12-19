@@ -31,8 +31,10 @@ pub(crate) struct MessageSearchHit {
     pub id: String,
     pub group_id: String,
     pub group_name: String,
-    pub project_id: String,
-    pub project_name: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
     pub author_name: Option<String>,
     pub text: String,
     pub at: i64,
@@ -320,10 +322,11 @@ pub(crate) fn query_messages(
         return Ok(Vec::new());
     }
     let mut sql = String::from(
-        "SELECT m.id, m.group_id, g.name, p.id, p.name, m.author_name, m.text, m.at
+        "SELECT m.id, m.group_id, g.name, p.id, p.name, a.id, a.name, m.author_name, m.text, m.at
          FROM messages m
          JOIN chat_groups g ON g.id = m.group_id
-         JOIN projects p ON p.id = g.project_id
+         LEFT JOIN projects p ON p.id = g.project_id
+         LEFT JOIN agents a ON a.id = g.bot_id
          WHERE 1=1",
     );
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
@@ -353,9 +356,11 @@ pub(crate) fn query_messages(
             group_name: row.get(2)?,
             project_id: row.get(3)?,
             project_name: row.get(4)?,
-            author_name: row.get(5)?,
-            text: row.get(6)?,
-            at: row.get(7)?,
+            bot_id: row.get(5)?,
+            bot_name: row.get(6)?,
+            author_name: row.get(7)?,
+            text: row.get(8)?,
+            at: row.get(9)?,
         })
     })?;
     rows.collect()
