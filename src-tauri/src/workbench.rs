@@ -263,8 +263,18 @@ impl Workbench {
         extra_dirs: &[&Path],
     ) -> DbResult<()> {
         // Trust this invocation's project without replacing member settings.
-        let key = toml::Value::String(project.to_string_lossy().into_owned());
-        command.arg("-c").arg(format!("projects.{key}.trust_level=\"trusted\""));
+        // Pass an inline table so paths containing dots (e.g. `.agentgroup`)
+        // are not split by Codex's `-c` dotted-key validator.
+        let mut entry = toml::Table::new();
+        entry.insert("trust_level".into(), toml::Value::String("trusted".into()));
+        let mut projects = toml::Table::new();
+        projects.insert(
+            project.to_string_lossy().into_owned(),
+            toml::Value::Table(entry),
+        );
+        command
+            .arg("-c")
+            .arg(format!("projects={}", toml::Value::Table(projects)));
         // Keep CLI sessions and skills in the member profile, while project
         // commands use the host's Git configuration and tool directories.
         let home = env::home_dir().ok_or("无法读取本机用户目录")?;
@@ -274,9 +284,16 @@ impl Workbench {
             .arg("-c")
             .arg(format!("shell_environment_policy.set={tool_env}"));
         self.adapter.apply_permission_args(command);
-        command.arg("--add-dir").arg(project);
-        for dir in extra_dirs {
-            command.arg("--add-dir").arg(dir);
+        let resuming = command
+            .as_std()
+            .get_args()
+            .next()
+            .is_some_and(|arg| arg == "resume");
+        if !resuming {
+            command.arg("--add-dir").arg(project);
+            for dir in extra_dirs {
+                command.arg("--add-dir").arg(dir);
+            }
         }
         Ok(())
     }
@@ -512,6 +529,50 @@ mod tests {
             key == "CODEX_HOME" && value == Some(bench.config_dir.as_os_str())
         }));
         assert!(!bench.home.join(".gitconfig").exists());
+    }
+
+    #[test]
+    fn codex_resume_omits_add_dir_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let extra = root.path().join("attachments");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&extra).unwrap();
+        let bench = Workbench::open(root.path().join("member"), "codex").unwrap();
+        let control = session_directory().unwrap();
+
+        let mut command = Command::new("codex");
+        command.arg("resume");
+        bench
+            .for_task_with_dirs(&mut command, &project, control.path(), &[extra.as_path()], true)
+            .unwrap();
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "--add-dir"));
+        assert!(args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"));
+
+        let dotted_project = root.path().join(".agentgroup").join("chat");
+        fs::create_dir_all(&dotted_project).unwrap();
+        let mut dotted_cmd = Command::new("codex");
+        bench
+            .for_task(&mut dotted_cmd, &dotted_project, control.path())
+            .unwrap();
+        let dotted_args: Vec<_> = dotted_cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let projects_arg = dotted_args
+            .windows(2)
+            .find(|pair| pair[0] == "-c" && pair[1].starts_with("projects="))
+            .map(|pair| pair[1].as_str())
+            .expect("expected inline projects table");
+        let parsed: toml::Table = toml::from_str(projects_arg).unwrap();
+        let key = dotted_project.to_string_lossy().into_owned();
+        assert_eq!(parsed["projects"][&key]["trust_level"].as_str(), Some("trusted"));
     }
 
     #[cfg(unix)]

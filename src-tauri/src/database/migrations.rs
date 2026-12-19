@@ -3,7 +3,7 @@ use rusqlite::{Transaction, params};
 use super::{DbResult, mentions::rewrite_draft_mentions};
 use crate::{collaboration, replies, roles, terminal_storage};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 17;
 
 pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     if version > CURRENT_SCHEMA_VERSION {
@@ -225,7 +225,7 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     }
     if version > 0 && version < 15 {
         if !has_column(tx, "agents", "collapsed")? {
-            tx.execute_batch("ALTER TABLE agents ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;")?;
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 1;")?;
         }
         if !has_column(tx, "chat_groups", "bot_id")? {
             tx.execute_batch(
@@ -263,6 +263,12 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
             tx.execute_batch("ALTER TABLE agents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;")?;
         }
         tx.execute_batch("PRAGMA user_version = 16;")?;
+    }
+    if version > 0 && version < 17 {
+        tx.execute_batch(
+            "UPDATE agents SET collapsed=1;
+             PRAGMA user_version = 17;",
+        )?;
     }
     Ok(())
 }

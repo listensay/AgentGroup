@@ -196,7 +196,7 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
         )?)?;
     } else {
         tx.execute(
-            "INSERT INTO agents(name,role,cli,model,avatar) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1))",
+            "INSERT INTO agents(name,role,cli,model,avatar,collapsed) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),1)",
             params![name, role, agent.cli, agent.model, agent.avatar],
         )?;
     }

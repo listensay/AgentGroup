@@ -11,7 +11,7 @@ CREATE TABLE agents (
     cli TEXT NOT NULL DEFAULT 'codex' CHECK (length(trim(cli)) > 0),
     model TEXT,
     avatar INTEGER CHECK (avatar BETWEEN 1 AND 100),
-    collapsed INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE chat_groups (
@@ -154,4 +154,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 16;
+PRAGMA user_version = 17;
