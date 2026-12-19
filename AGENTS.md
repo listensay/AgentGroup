@@ -50,3 +50,9 @@ AI 生成或修改界面时，必须保证字体具有良好的可读性，避�
 - **响应式可读性**：不同屏幕尺寸下必须保持合理的字体大小，不得在移动端或小屏幕设备上通过缩小字体解决布局溢出问题，应优先调整布局和内容结构。
 - **统一设计规范**：优先使用项目现有的字体变量、字号 Token 和设计系统，避免同一页面出现大量无规律的字号与字重。
 - **实际视觉检查**：完成界面修改后，检查页面标题、正文、表格、表单、按钮及辅助信息的实际显示效果，确保文字清晰、层级明确，不存在需要刻意放大才能阅读的内容。
+
+## 发布说明
+
+- 更新记录写在 [`CHANGELOG.md`](CHANGELOG.md)，格式为 `## [X.Y.Z] - YYYY-MM-DD`，最新版本放最前。
+- 同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 及锁文件版本号后，推送 `vX.Y.Z` 标签即可触发 GitHub Actions 构建 macOS、Windows x64 和 Linux x64 安装包（生成 Release 草稿）。
+- 首次发布前，将与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 配对的私钥存入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`。macOS 默认 ad-hoc 签名；配置 Apple Developer ID 凭据后自动启用正式签名与公证。

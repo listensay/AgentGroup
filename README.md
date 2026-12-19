@@ -64,12 +64,6 @@ npm run build
 
 安装包输出到 `src-tauri/target/release/bundle/`。
 
-## 发布说明
-
-- 更新记录写在 [`CHANGELOG.md`](CHANGELOG.md)，格式为 `## [X.Y.Z] - YYYY-MM-DD`，最新版本放最前。
-- 同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 及锁文件版本号后，推送 `vX.Y.Z` 标签即可触发 GitHub Actions 构建 macOS、Windows x64 和 Linux x64 安装包（生成 Release 草稿）。
-- 首次发布前，将与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 配对的私钥存入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`。macOS 默认 ad-hoc 签名；配置 Apple Developer ID 凭据后自动启用正式签名与公证。
-
 ## 目录结构
 
 | 路径 | 说明 |
