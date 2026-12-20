@@ -379,4 +379,138 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn coordinator_skip_saves_reply_instead_of_silent_completion() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentgroup-collab-skip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::database::Database::open(&dir).unwrap();
+        db.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO projects(id,name,path) VALUES ('p','P','/tmp');
+                 INSERT INTO chat_groups(id,project_id,name,topic) VALUES ('grp','p','G','T');
+                 INSERT INTO agents(id,name,role,cli) VALUES
+                     ('git','Git助手','提交','codex'),
+                     ('devops','构建与发布','发布','codex');
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES ('grp','git',0),('grp','devops',1);
+                 INSERT INTO messages(id,group_id,text) VALUES ('req','grp','@Git助手 @构建与发布 提交并发布');",
+            )?;
+            let collab_id = create_collaboration(tx, "grp", "req", &["git".into(), "devops".into()])?;
+            let job_id: i64 = tx.query_row(
+                "SELECT id FROM reply_jobs WHERE collaboration_id=?",
+                [collab_id],
+                |row| row.get(0),
+            )?;
+            let agent = crate::database::Agent {
+                name: "Git助手".into(),
+                avatar: None,
+                role: "提交".into(),
+                cli: "codex".into(),
+                model: None,
+                default_model: None,
+                collapsed: false,
+                enabled: true,
+            };
+            let ctx = super::JobContext {
+                job_id,
+                group_id: "grp",
+                agent_id: "git",
+                agent: &agent,
+                collaboration_id: collab_id,
+                collaboration_task_id: None,
+            };
+            let output = "```agentgroup-collab\n{\"action\":\"skip\",\"silent\":true}\n```";
+            let result = super::handle_output(tx, &ctx, output.into(), None, None)?;
+            assert!(result.is_ok());
+
+            let status: String = tx.query_row(
+                "SELECT status FROM collaborations WHERE id=?",
+                [collab_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "completed");
+            let reply_text: String = tx.query_row(
+                "SELECT text FROM messages WHERE reply_to='req'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(reply_text, "无需处理");
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_silent_plan_with_unmatched_bots_saves_warning_and_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentgroup-collab-warn-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::database::Database::open(&dir).unwrap();
+        db.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO projects(id,name,path) VALUES ('p','P','/tmp');
+                 INSERT INTO chat_groups(id,project_id,name,topic) VALUES ('grp','p','G','T');
+                 INSERT INTO agents(id,name,role,cli) VALUES
+                     ('git','Git助手','提交','codex'),
+                     ('devops','构建与发布','发布','codex');
+                 INSERT INTO group_members(group_id,agent_id,position) VALUES ('grp','git',0),('grp','devops',1);
+                 INSERT INTO messages(id,group_id,text) VALUES ('req','grp','@Git助手 @构建与发布 提交并发布');",
+            )?;
+            let collab_id = create_collaboration(tx, "grp", "req", &["git".into(), "devops".into()])?;
+            let job_id: i64 = tx.query_row(
+                "SELECT id FROM reply_jobs WHERE collaboration_id=?",
+                [collab_id],
+                |row| row.get(0),
+            )?;
+            let agent = crate::database::Agent {
+                name: "Git助手".into(),
+                avatar: None,
+                role: "提交".into(),
+                cli: "codex".into(),
+                model: None,
+                default_model: None,
+                collapsed: false,
+                enabled: true,
+            };
+            let ctx = super::JobContext {
+                job_id,
+                group_id: "grp",
+                agent_id: "git",
+                agent: &agent,
+                collaboration_id: collab_id,
+                collaboration_task_id: None,
+            };
+            let output = "```agentgroup-collab\n{\"action\":\"plan\",\"silent\":true,\"tasks\":[{\"id\":\"T1\",\"bot\":\"构建与发布（DevOps）\",\"task\":\"发布版本\",\"depends_on\":[],\"status\":\"pending\"}]}\n```";
+            let result = super::handle_output(tx, &ctx, output.into(), None, None)?;
+            assert!(result.is_ok());
+
+            let status: String = tx.query_row(
+                "SELECT status FROM collaborations WHERE id=?",
+                [collab_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "failed");
+            let reply_text: String = tx.query_row(
+                "SELECT text FROM messages WHERE reply_to='req'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(reply_text.contains("任务未派发（非参与成员）：构建与发布（DevOps）"));
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

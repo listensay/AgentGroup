@@ -185,10 +185,26 @@ fn handle_coordinator_output(
     };
 
     match decision {
-        Decision::Skip { .. } => {
+        Decision::Skip { reason } => {
+            let text = if !body.trim().is_empty() {
+                body
+            } else if let Some(reason) = reason.as_deref().map(str::trim).filter(|r| !r.is_empty())
+            {
+                reason.to_owned()
+            } else {
+                "无需处理".to_owned()
+            };
+            let (_, evicted) = save_chat_message(
+                tx,
+                job,
+                &ctx.collaboration.anchor_message_id,
+                &text,
+                model,
+                terminal,
+            )?;
             tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.job_id])?;
             touch_collaboration(tx, job.collaboration_id, "completed")?;
-            Ok(Ok(0))
+            Ok(Ok(evicted))
         }
         Decision::Fail { reason } => {
             if !body.trim().is_empty() {
@@ -221,7 +237,10 @@ fn handle_coordinator_output(
                 }
                 display_body.push_str(warning);
             }
-            if !silent && !display_body.trim().is_empty() {
+            let has_warnings = !warnings.is_empty();
+            let should_save_message =
+                !display_body.trim().is_empty() && (!silent || has_warnings);
+            if should_save_message {
                 let (saved_id, count) = save_chat_message(
                     tx,
                     job,
@@ -287,7 +306,7 @@ fn handle_coordinator_output(
             }
 
             tx.execute("DELETE FROM reply_jobs WHERE id=?", [job.job_id])?;
-            if any_failed {
+            if any_failed || (tasks.is_empty() && has_warnings) {
                 touch_collaboration(tx, job.collaboration_id, "failed")?;
             } else {
                 touch_collaboration(tx, job.collaboration_id, "active")?;

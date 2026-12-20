@@ -135,7 +135,7 @@ pub(crate) fn build_prompt_section(
         out.push_str("  ]\n");
         out.push_str("}\n");
         out.push_str("```\n");
-        out.push_str("其中 bot 必须使用上方参与成员的完整名称，depends_on 填前置任务的 id 数组（无依赖填 []），你已在本轮完成的任务填 \"status\": \"done\"，待执行填 \"pending\"。若无人需要处理，可输出 {\"action\": \"skip\", \"silent\": true}。\n");
+        out.push_str("其中 bot 必须使用上方参与成员的完整名称，depends_on 填前置任务的 id 数组（无依赖填 []），你已在本轮完成的任务填 \"status\": \"done\"，待执行填 \"pending\"。若无人需要处理，请简要说明原因，或输出 {\"action\": \"skip\", \"reason\": \"简短原因\"}。\n");
     }
 
     out
