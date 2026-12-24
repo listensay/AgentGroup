@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -18,7 +18,7 @@ use super::{
 use crate::{
     cli,
     collaboration,
-    database::{Agent, Database, DbResult},
+    database::{Agent, Database, DbResult, parse_agent_tags},
     worktrees,
 };
 
@@ -159,7 +159,6 @@ pub(super) fn claim_with_pending(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut waiting_write_paths: Vec<PathBuf> = Vec::new();
     let mut invalidated_dependents = false;
 
     for (id, group_id, project_path, worktree_path) in candidates {
@@ -172,13 +171,6 @@ pub(super) fn claim_with_pending(
             if !still_queued {
                 continue;
             }
-        }
-        if active
-            .values()
-            .chain(pending_release.iter())
-            .any(|job| job.group_id == group_id)
-        {
-            continue;
         }
         let path = match project_path {
             Some(project_path) => {
@@ -203,33 +195,19 @@ pub(super) fn claim_with_pending(
                 dir
             }
         };
-        if waiting_write_paths
-            .iter()
-            .any(|waiting| worktrees::paths_overlap(&path, waiting))
-        {
-            continue;
-        }
-        let blocked_by_active = active
-            .values()
-            .chain(pending_release.iter())
-            .any(|running_job| {
-                worktrees::paths_overlap(&path, &running_job.path)
-            });
-        if blocked_by_active {
-            waiting_write_paths.push(path);
-            continue;
-        }
 
         let (mut job, turn, request, request_quote_id, task, source_message_id, dispatcher_name, new_input) = tx.query_row(
             "SELECT j.agent_id, request.id, a.name, a.role, a.cli, a.model, g.name, g.topic,
                     request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
                     j.collaboration_id, j.collaboration_task_id, request.quote_id, m.author_id,
                     j.session_dir, j.session_message_id IS NOT NULL AND j.session_message_id<>request.id,
-                    j.session_id IS NOT NULL OR j.retry_count>0
+                    j.session_id IS NOT NULL OR j.retry_count>0, a.position, a.strengths, a.taboos
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
             |row| {
+                let strengths_raw: String = row.get(23)?;
+                let taboos_raw: String = row.get(24)?;
                 let agent = Agent {
                     name: row.get(2)?,
                     avatar: row.get(14)?,
@@ -239,6 +217,9 @@ pub(super) fn claim_with_pending(
                     default_model: None,
                     collapsed: false,
                     enabled: true,
+                    position: row.get(22)?,
+                    strengths: parse_agent_tags(&strengths_raw),
+                    taboos: parse_agent_tags(&taboos_raw),
                 };
                 let group_name: String = row.get(6)?;
                 let topic: String = row.get(7)?;
@@ -280,7 +261,13 @@ pub(super) fn claim_with_pending(
             },
         )?;
 
+        let same_agent_busy = active
+            .values()
+            .chain(pending_release.iter())
+            .any(|running| running.group_id == job.group_id && running.agent_id == job.agent_id);
+
         if job.session_id.is_none()
+            && !same_agent_busy
             && !job.resume_required
             && job.collaboration_task_id.is_none()
             && cli::adapter(&job.agent.cli).is_ok_and(|adapter| adapter.supports_session_resume())
@@ -301,6 +288,10 @@ pub(super) fn claim_with_pending(
                     Some(&working_dir),
                     &job.path,
                 )
+                && !active
+                    .values()
+                    .chain(pending_release.iter())
+                    .any(|running| running.session_id.as_deref() == Some(session_id.as_str()))
             {
                 job.session_id = Some(session_id);
                 job.group_session_resume = true;

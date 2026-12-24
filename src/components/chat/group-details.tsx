@@ -713,17 +713,37 @@ export function GroupDetails({
               {group.members.map((id) => {
                 const agent = agents[id];
                 if (!agent) return null;
+                const disabled = agent.enabled === false;
                 return (
                   <li key={id}>
                     <Button
-                      type="button" variant="ghost" className="group/person h-auto w-full justify-start gap-2.5 rounded-nav px-1.5 py-2 whitespace-normal"
+                      type="button"
+                      variant="ghost"
+                      data-disabled-bot={disabled || undefined}
+                      className={cn(
+                        "group/person h-auto w-full justify-start gap-2.5 rounded-nav px-1.5 py-2 whitespace-normal",
+                        disabled && "bg-muted/45 opacity-75 hover:bg-muted/65",
+                      )}
                       onClick={() => onMention(id)}
-                      aria-label={`提及 ${agent.name}`}
+                      aria-label={disabled ? `提及 ${agent.name}（已停用）` : `提及 ${agent.name}`}
                     >
-                      <MemberIdentity name={agent.name} role={agent.model || agent.defaultModel || "默认模型"} avatar={agent.avatar} />
+                      <MemberIdentity
+                        name={agent.name}
+                        role={agent.model || agent.defaultModel || "默认模型"}
+                        avatar={agent.avatar}
+                        disabled={disabled}
+                      />
+                      {disabled && (
+                        <Badge
+                          variant="secondary"
+                          className="ml-auto shrink-0 border-border/80 bg-muted px-1.5 py-0.5 text-[12px] tracking-normal text-muted-foreground"
+                        >
+                          已停用
+                        </Badge>
+                      )}
                       {running.has(id)
-                        ? <Spinner className="ml-auto size-4 text-muted-foreground" aria-label={`${agent.name}执行中`} />
-                        : <AtSign className="ml-auto size-4 text-mention opacity-0 group-hover/person:opacity-100 group-focus-visible/person:opacity-100" aria-hidden="true" />}
+                        ? <Spinner className={cn("size-4 text-muted-foreground", !disabled && "ml-auto")} aria-label={`${agent.name}执行中`} />
+                        : !disabled && <AtSign className="ml-auto size-4 text-mention opacity-0 group-hover/person:opacity-100 group-focus-visible/person:opacity-100" aria-hidden="true" />}
                     </Button>
                   </li>
                 );

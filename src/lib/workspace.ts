@@ -44,6 +44,7 @@ export type Change =
   | { type: "saveGroup"; id?: string; projectId?: string | null; name: string; topic: string; members?: string[]; worktree?: WorktreeConfig }
   | { type: "addGroupMembers"; id: string; members: string[] }
   | { type: "saveAgent"; id?: string; profile: AgentProfile }
+  | { type: "reorderAgents"; ids: string[] }
   | { type: "sendMessage"; groupId: string; text: string; attachments?: StagedAttachment[]; quoteId?: string | null }
   | { type: JobAction | "dismissJob"; id: number }
   | { type: "cancelCollaboration"; id: number };

@@ -539,6 +539,7 @@ function App() {
                 roles={workspace.roles}
                 navigation={navigation}
                 onSave={saveAgent}
+                onReorder={(ids) => change({ type: "reorderAgents", ids })}
                 onToggleEnabled={(id, enabled) => change({ type: "setAgentEnabled", id, enabled })}
                 onDelete={(id) => change({ type: "deleteAgent", id })}
               />

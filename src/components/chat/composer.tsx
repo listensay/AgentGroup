@@ -162,9 +162,10 @@ export function Composer({
       <Popover {...popoverProps}>
         <PopoverAnchor asChild>
           <InputGroup
+            data-dragging-files={dragging || undefined}
             className={cn(
               "h-auto flex-col items-stretch gap-2 rounded-cards border-input px-3 py-2.5",
-              dragging && "border-primary bg-primary/[0.03]",
+              dragging && "border-zinc-400 focus-within:border-zinc-400 bg-muted/70",
             )}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
@@ -6,7 +6,7 @@ use serde::Deserialize;
 use super::{
     Database, DbResult, changed, collect_rows,
     mentions::{mentions, rewrite_draft_mentions},
-    workspace::{self, Agent, Workspace, group_members},
+    workspace::{self, Agent, Workspace, group_members, normalize_agent_tags},
 };
 use crate::{
     attachments::{self, MAX_ATTACHMENTS_PER_MESSAGE, StagedAttachment},
@@ -184,6 +184,8 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
     }
     let name = agent.name.trim();
     let role = agent.role.trim();
+    let strengths = serde_json::to_string(&normalize_agent_tags(&agent.strengths))?;
+    let taboos = serde_json::to_string(&normalize_agent_tags(&agent.taboos))?;
     if let Some(id) = id {
         let old_name: String =
             tx.query_row("SELECT name FROM agents WHERE id=?", [&id], |r| r.get(0))?;
@@ -191,13 +193,47 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
             rewrite_draft_mentions(tx, &id, name)?;
         }
         changed(tx.execute(
-            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1) WHERE id=?",
-            params![name, role, agent.cli, agent.model, agent.avatar, id],
+            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1),strengths=?,taboos=? WHERE id=?",
+            params![name, role, agent.cli, agent.model, agent.avatar, strengths, taboos, id],
         )?)?;
     } else {
+        let next_position: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM agents",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute(
-            "INSERT INTO agents(name,role,cli,model,avatar,collapsed) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),1)",
-            params![name, role, agent.cli, agent.model, agent.avatar],
+            "INSERT INTO agents(name,role,cli,model,avatar,collapsed,position,strengths,taboos) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),1,?,?,?)",
+            params![name, role, agent.cli, agent.model, agent.avatar, next_position, strengths, taboos],
+        )?;
+    }
+    Ok(())
+}
+
+fn reorder_agents(tx: &Transaction<'_>, ids: &[String]) -> DbResult<()> {
+    let existing = collect_rows(
+        tx,
+        "SELECT id FROM agents ORDER BY position, rowid",
+        [],
+        |r| r.get::<_, String>(0),
+    )?;
+    let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::with_capacity(existing.len());
+    for id in ids {
+        if existing_set.contains(id.as_str()) && seen.insert(id.as_str()) {
+            ordered.push(id.as_str());
+        }
+    }
+    for id in &existing {
+        if seen.insert(id.as_str()) {
+            ordered.push(id.as_str());
+        }
+    }
+    for (index, id) in ordered.into_iter().enumerate() {
+        tx.execute(
+            "UPDATE agents SET position=? WHERE id=?",
+            params![i64::try_from(index)?, id],
         )?;
     }
     Ok(())
@@ -260,6 +296,9 @@ pub(crate) enum Change {
     SaveAgent {
         id: Option<String>,
         profile: Agent,
+    },
+    ReorderAgents {
+        ids: Vec<String>,
     },
     DeleteAgent {
         id: String,
@@ -568,6 +607,7 @@ fn apply_change_with_prepared(
             tx.execute("UPDATE preferences SET selected=? WHERE id=1", [id])?;
         }
         Change::SaveAgent { id, profile } => save_agent(tx, id, profile)?,
+        Change::ReorderAgents { ids } => reorder_agents(tx, &ids)?,
         Change::DeleteAgent { id } => {
             if id == "assistant" {
                 tx.execute("DELETE FROM group_naming_jobs", [])?;

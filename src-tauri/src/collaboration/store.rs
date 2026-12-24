@@ -7,7 +7,7 @@ use super::{
     ParticipantInfo, truncate_chars,
 };
 use crate::{
-    database::DbResult,
+    database::{DbResult, append_trait_summary, parse_agent_tags},
     roles,
     terminal_storage::{self, EncodedTerminalSnapshot},
 };
@@ -140,32 +140,40 @@ fn load_participants(
     participant_ids: &[String],
 ) -> DbResult<Vec<ParticipantInfo>> {
     let mut stmt = tx.prepare(
-        "SELECT a.id, a.name, a.role
+        "SELECT a.id, a.name, a.role, a.strengths, a.taboos
          FROM group_members m JOIN agents a ON a.id=m.agent_id
          WHERE m.group_id=? AND a.id<>'assistant'
          ORDER BY m.position",
     )?;
-    let by_id: HashMap<String, (String, String)> = stmt
+    let by_id: HashMap<String, (String, String, Vec<String>, Vec<String>)> = stmt
         .query_map([group_id], |row| {
+            let strengths_raw: String = row.get(3)?;
+            let taboos_raw: String = row.get(4)?;
             Ok((
                 row.get::<_, String>(0)?,
-                (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                (
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    parse_agent_tags(&strengths_raw),
+                    parse_agent_tags(&taboos_raw),
+                ),
             ))
         })?
         .collect::<Result<HashMap<_, _>, _>>()?;
 
     let mut result = Vec::new();
     for id in participant_ids {
-        let Some((name, role)) = by_id.get(id) else {
+        let Some((name, role, strengths, taboos)) = by_id.get(id) else {
             continue;
         };
-        let description = match roles::role(id) {
+        let base_description = match roles::role(id) {
             Some(preset) if role.trim() != preset.specialty && !role.trim().is_empty() => {
                 format!("{}（{}）", role.trim(), preset.boundary)
             }
             Some(preset) => preset.boundary.to_owned(),
             None => role.trim().to_owned(),
         };
+        let description = append_trait_summary(&base_description, strengths, taboos);
         result.push(ParticipantInfo {
             id: id.clone(),
             name: name.clone(),

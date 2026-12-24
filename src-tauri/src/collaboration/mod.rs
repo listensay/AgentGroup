@@ -416,6 +416,9 @@ mod tests {
                 default_model: None,
                 collapsed: false,
                 enabled: true,
+                position: 0,
+                strengths: Vec::new(),
+                taboos: Vec::new(),
             };
             let ctx = super::JobContext {
                 job_id,
@@ -483,6 +486,9 @@ mod tests {
                 default_model: None,
                 collapsed: false,
                 enabled: true,
+                position: 0,
+                strengths: Vec::new(),
+                taboos: Vec::new(),
             };
             let ctx = super::JobContext {
                 job_id,

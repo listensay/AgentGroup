@@ -10,7 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { agentsByName, groupJobStatus, groupWorktreeLabel, JOB_STATUS_LABEL, type AgentCatalog, type AgentProfile, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
+import { agentsInOrder, groupJobStatus, groupWorktreeLabel, JOB_STATUS_LABEL, type AgentCatalog, type AgentProfile, type Group, type GroupJobStatus, type Project } from "@/lib/chat";
 import { Avatar } from "./identity";
 
 export type Page = "chat" | "members" | "settings";
@@ -294,7 +294,7 @@ function BotEntry({ agentId, agent, groups, selected, page, onSelect, onCollapse
 }
 
 export function Sidebar({ projects, groups, agents, onLocateJob, selected, page, updateAvailable, updateVersion, updateBusy, onInstallUpdate, onSelect, onSearch, onCreateProject, onCreateBot, onEditBot, onAddGroup, onCollapseProject, onCollapseAgent, onCreateBotChat, onEditProject, onDeleteProject, onPin, onEdit, onDelete, onNavigate }: SidebarProps) {
-  const bots = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false);
+  const bots = agentsInOrder(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false);
   const interrupted = groups.flatMap((group) =>
     group.jobs.filter((job) => job.status === "interrupted").map((job) => ({ group, job })),
   );

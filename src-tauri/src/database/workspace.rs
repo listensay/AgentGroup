@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,54 @@ fn default_enabled() -> bool {
     true
 }
 
+pub(crate) fn normalize_agent_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized
+}
+
+pub(crate) fn parse_agent_tags(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .map(|tags| normalize_agent_tags(&tags))
+        .unwrap_or_default()
+}
+
+pub(crate) fn append_trait_summary(
+    base: &str,
+    strengths: &[String],
+    taboos: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if !strengths.is_empty() {
+        parts.push(format!("特长：{}", strengths.join("、")));
+    }
+    if !taboos.is_empty() {
+        parts.push(format!("禁忌：{}", taboos.join("、")));
+    }
+    if parts.is_empty() {
+        return base.to_owned();
+    }
+    let base = base.trim();
+    if base.is_empty() {
+        return format!("{}。", parts.join("；"));
+    }
+    let sep = if base.ends_with(['。', '！', '？', '.', '!', '?']) {
+        ""
+    } else {
+        "。"
+    };
+    format!("{base}{sep}{}。", parts.join("；"))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Agent {
@@ -37,6 +88,12 @@ pub(crate) struct Agent {
     pub collapsed: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub strengths: Vec<String>,
+    #[serde(default)]
+    pub taboos: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -162,9 +219,11 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     )?;
     let agents = collect_rows(
         tx,
-        "SELECT id,name,role,cli,model,avatar,collapsed,enabled FROM agents ORDER BY rowid",
+        "SELECT id,name,role,cli,model,avatar,collapsed,enabled,position,strengths,taboos FROM agents ORDER BY position,rowid",
         [],
         |r| {
+            let strengths_raw: String = r.get(9)?;
+            let taboos_raw: String = r.get(10)?;
             Ok((
                 r.get::<_, String>(0)?,
                 Agent {
@@ -176,6 +235,9 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     default_model: None,
                     collapsed: r.get(6)?,
                     enabled: r.get(7)?,
+                    position: r.get(8)?,
+                    strengths: parse_agent_tags(&strengths_raw),
+                    taboos: parse_agent_tags(&taboos_raw),
                 },
             ))
         },
@@ -441,7 +503,7 @@ pub(super) fn snapshot(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Worksp
 pub(crate) fn group_members(tx: &Transaction<'_>, group_id: &str) -> DbResult<Vec<(String, String)>> {
     Ok(collect_rows(
         tx,
-        "SELECT a.id, a.name FROM group_members m JOIN agents a ON a.id=m.agent_id WHERE group_id=? ORDER BY position",
+        "SELECT a.id, a.name FROM group_members m JOIN agents a ON a.id=m.agent_id WHERE m.group_id=? ORDER BY m.position",
         [group_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)

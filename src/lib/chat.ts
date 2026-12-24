@@ -12,6 +12,9 @@ export interface AgentProfile {
   defaultModel?: string | null;
   collapsed?: boolean;
   enabled?: boolean;
+  position?: number;
+  strengths?: string[];
+  taboos?: string[];
 }
 export type AgentCatalog = Record<AgentId, AgentProfile>;
 export interface MemberRole {
@@ -22,10 +25,35 @@ export interface MemberRole {
 
 const nameOrder = new Intl.Collator("zh-CN", { numeric: true });
 
+export function agentsInOrder(agents: AgentCatalog) {
+  return Object.entries(agents).sort(([leftId, left], [rightId, right]) => {
+    const leftPos = typeof left.position === "number" ? left.position : Number.MAX_SAFE_INTEGER;
+    const rightPos = typeof right.position === "number" ? right.position : Number.MAX_SAFE_INTEGER;
+    if (leftPos !== rightPos) return leftPos - rightPos;
+    return nameOrder.compare(left.name, right.name) || leftId.localeCompare(rightId);
+  });
+}
+
 export function agentsByName(agents: AgentCatalog) {
-  return Object.entries(agents).sort(([leftId, left], [rightId, right]) =>
-    nameOrder.compare(left.name, right.name) || leftId.localeCompare(rightId),
-  );
+  return agentsInOrder(agents);
+}
+
+export function normalizeTags(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of tags) {
+    const value = raw.trim();
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
+export function splitTagInput(raw: string): string[] {
+  return normalizeTags(raw.split(/[,，、\n]/));
 }
 
 export interface Project {
@@ -182,7 +210,7 @@ export interface MessageSearchHit {
 }
 
 export const JOB_STATUS_LABEL = {
-  queued: "排队中",
+  queued: "启动中",
   running: "执行中",
   failed: "执行失败",
   interrupted: "已中断",

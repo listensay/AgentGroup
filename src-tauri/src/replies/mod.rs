@@ -66,6 +66,9 @@ impl Job {
                 default_model: self.agent.default_model.clone(),
                 collapsed: self.agent.collapsed,
                 enabled: self.agent.enabled,
+                position: self.agent.position,
+                strengths: self.agent.strengths.clone(),
+                taboos: self.agent.taboos.clone(),
             },
             members: self.members.clone(),
             prompt: self.prompt.clone(),
@@ -2487,7 +2490,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_serializes_overlapping_paths_and_isolates_worktrees() -> DbResult<()> {
+    fn concurrent_messages_claim_immediately_without_queue_blocking_and_isolate_busy_sessions() -> DbResult<()> {
         use std::sync::Arc;
         use crate::database;
 
@@ -2511,15 +2514,14 @@ mod tests {
                      ('g-read-1','p-main','主项目群'),
                      ('g-read-2','p-sub','子目录群'),
                      ('g-write','p-main','写入群'),
-                     ('g-read-3','p-main','后续群'),
                      ('g-agy','p-main','Agy群');
                  INSERT INTO group_members(group_id,agent_id,position) VALUES
                      ('g-read-1','programmer',0),
+                     ('g-read-1','tester',1),
                      ('g-read-2','programmer',0),
                      ('g-write','programmer',0),
-                     ('g-read-3','programmer',0),
                      ('g-agy','tester',0);
-                 UPDATE agents SET cli='codex' WHERE id='programmer';
+                 UPDATE agents SET cli='claude' WHERE id='programmer';
                  UPDATE agents SET cli='agy' WHERE id='tester';",
             )?;
             tx.execute(
@@ -2533,51 +2535,87 @@ mod tests {
                      ('g-wt-a','programmer',0),
                      ('g-wt-b','programmer',0);",
             )?;
+            tx.execute(
+                "INSERT INTO group_cli_sessions(group_id, agent_id, cli, session_id, working_dir)
+                 VALUES ('g-read-1', 'programmer', 'claude', 'claude:busy-sess-1', ?)",
+                [main_project.to_string_lossy()],
+            )?;
 
             database::send_message(tx, "g-read-1", "@程序 分析代码架构")?;
             let read1 = Arc::new(claim(tx, &HashMap::new())?.unwrap());
             assert_eq!(read1.group_id, "g-read-1");
+            assert!(read1.group_session_resume);
+            assert_eq!(read1.session_id.as_deref(), Some("claude:busy-sess-1"));
 
-            database::send_message(tx, "g-read-2", "@程序 查看子目录实现")?;
+            // Same group + same bot while read1 is running: claimed immediately, but starts a fresh session.
             database::send_message(tx, "g-read-1", "@程序 再看一次模块列表")?;
-            assert!(
-                super::queue::claim_with_pending(
-                    tx,
-                    None,
-                    &HashMap::new(),
-                    std::slice::from_ref(&read1),
-                )?
-                .is_none()
+            let same_bot_concurrent = Arc::new(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
+                    .expect("same-group same-bot message should claim immediately"),
             );
+            assert_eq!(same_bot_concurrent.group_id, "g-read-1");
+            assert_eq!(same_bot_concurrent.agent_id, "programmer");
+            assert!(!same_bot_concurrent.group_session_resume);
+            assert_eq!(same_bot_concurrent.session_id, None);
+            assert!(same_bot_concurrent.prompt.contains("再看一次模块列表"));
 
+            // Same group + another bot while read1 is running: claimed immediately.
+            database::send_message(tx, "g-read-1", "@测试 检查回归")?;
+            let same_group_other_bot = Arc::new(
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), &[read1.clone(), same_bot_concurrent.clone()])?
+                    .expect("same-group different-bot message should claim immediately"),
+            );
+            assert_eq!(same_group_other_bot.group_id, "g-read-1");
+            assert_eq!(same_group_other_bot.agent_id, "tester");
+
+            // Overlapping paths (sub-directory & same project) claim immediately too.
+            database::send_message(tx, "g-read-2", "@程序 查看子目录实现")?;
             database::send_message(tx, "g-write", "@程序 修改登录逻辑")?;
-            database::send_message(tx, "g-read-3", "@程序 评审登录逻辑")?;
-            assert!(
-                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
-                    .is_none()
-            );
-
             database::send_message(tx, "g-agy", "@测试 查看代码")?;
-            assert!(
-                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
-                    .is_none()
-            );
+            let in_flight = vec![read1.clone(), same_bot_concurrent, same_group_other_bot];
+            let sub_job = super::queue::claim_with_pending(tx, None, &HashMap::new(), &in_flight)?.unwrap();
+            assert_eq!(sub_job.group_id, "g-read-2");
+            let write_job = super::queue::claim_with_pending(tx, None, &HashMap::new(), &in_flight)?.unwrap();
+            assert_eq!(write_job.group_id, "g-write");
+            let agy_job = super::queue::claim_with_pending(tx, None, &HashMap::new(), &in_flight)?.unwrap();
+            assert_eq!(agy_job.group_id, "g-agy");
 
+            // Independent worktrees continue to claim concurrently.
             database::send_message(tx, "g-wt-a", "@程序 修改分支A代码")?;
             database::send_message(tx, "g-wt-b", "@程序 修改分支B代码")?;
             let wt_job_a = Arc::new(
-                super::queue::claim_with_pending(tx, None, &HashMap::new(), std::slice::from_ref(&read1))?
-                    .unwrap(),
+                super::queue::claim_with_pending(tx, None, &HashMap::new(), &in_flight)?.unwrap(),
             );
             assert_eq!(wt_job_a.group_id, "g-wt-a");
             let wt_job_b = super::queue::claim_with_pending(
                 tx,
                 None,
                 &HashMap::new(),
-                &[read1.clone(), wt_job_a.clone()],
+                &[read1, wt_job_a],
             )?
             .unwrap();
             assert_eq!(wt_job_b.group_id, "g-wt-b");
+
+            // A future retry_at backoff job stays deferred, while a brand-new message for the same
+            // group/bot claims immediately; once no same-agent jobs are in flight, group session resumes again.
+            database::send_message(tx, "g-read-1", "@程序 退避中的任务")?;
+            let backoff_job_id: i64 = tx.query_row(
+                "SELECT id FROM reply_jobs WHERE group_id='g-read-1' AND status='queued' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE reply_jobs SET retry_at=CAST(unixepoch('subsec')*1000 AS INTEGER)+60000 WHERE id=?",
+                [backoff_job_id],
+            )?;
+            assert!(claim(tx, &HashMap::new())?.is_none());
+
+            database::send_message(tx, "g-read-1", "@程序 空闲后恢复会话")?;
+            let resumed = claim(tx, &HashMap::new())?.expect("new message should bypass future retry_at job");
+            assert_ne!(resumed.id, backoff_job_id);
+            assert!(resumed.group_session_resume);
+            assert_eq!(resumed.session_id.as_deref(), Some("claude:busy-sess-1"));
+            assert!(claim(tx, &HashMap::new())?.is_none());
             Ok(())
         })?;
         Ok(())

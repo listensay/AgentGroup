@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEventHandler, type KeyboardEvent, type RefObject } from "react";
 import { FileText, Folder } from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { InputGroupTextarea } from "@/components/ui/input-group";
 import { PopoverContent } from "@/components/ui/popover";
@@ -328,11 +329,27 @@ export function useMentionInput({
         {mentionOpen && (
           <CommandList label="群组 Bot" className="max-h-[min(295px,48dvh,calc(var(--radix-popover-content-available-height)-10px))] overscroll-contain">
             <CommandEmpty className="py-5 text-center text-[14px] text-muted-foreground">{members.length ? "未找到 Bot" : "暂无 Bot"}</CommandEmpty>
-            {mentionMatches.map((id) => (
-              <CommandItem key={id} value={`mention:${id.toLowerCase()}`} onSelect={() => chooseMention(id)} className="cursor-pointer gap-2.5 p-2">
-                <MemberIdentity name={agents[id].name} role={agents[id].role} avatar={agents[id].avatar} />
-              </CommandItem>
-            ))}
+            {mentionMatches.map((id) => {
+              const disabled = agents[id].enabled === false;
+              return (
+                <CommandItem
+                  key={id}
+                  value={`mention:${id.toLowerCase()}`}
+                  onSelect={() => chooseMention(id)}
+                  className={cn("cursor-pointer gap-2.5 p-2", disabled && "opacity-75")}
+                >
+                  <MemberIdentity name={agents[id].name} role={agents[id].role} avatar={agents[id].avatar} disabled={disabled} />
+                  {disabled && (
+                    <Badge
+                      variant="secondary"
+                      className="ml-auto shrink-0 border-border/80 bg-muted px-1.5 py-0.5 text-[12px] tracking-normal text-muted-foreground"
+                    >
+                      已停用
+                    </Badge>
+                  )}
+                </CommandItem>
+              );
+            })}
           </CommandList>
         )}
         {fileOpen && (

@@ -39,10 +39,22 @@ export function CliIdentity({ cli, model }: Pick<AgentProfile, "cli" | "model">)
   );
 }
 
-export function MemberIdentity({ own, name, role, avatar }: { own?: boolean; name: string; role: ReactNode; avatar?: number | null }) {
+export function MemberIdentity({
+  own,
+  name,
+  role,
+  avatar,
+  disabled,
+}: {
+  own?: boolean;
+  name: string;
+  role: ReactNode;
+  avatar?: number | null;
+  disabled?: boolean;
+}) {
   return (
-    <><Avatar own={own} avatar={avatar} /><span className="flex min-w-0 flex-col gap-0.5 text-left wrap-anywhere">
-      <strong className="text-body-sm font-semibold">{name}</strong>
+    <><Avatar own={own} avatar={avatar} className={disabled ? "grayscale opacity-60" : undefined} /><span className="flex min-w-0 flex-col gap-0.5 text-left wrap-anywhere">
+      <strong className={cn("text-body-sm font-semibold", disabled && "text-muted-foreground line-through decoration-muted-foreground/60")}>{name}</strong>
       <small className="text-caption font-normal text-muted-foreground">{role}</small>
     </span></>
   );

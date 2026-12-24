@@ -12,7 +12,10 @@ CREATE TABLE agents (
     model TEXT,
     avatar INTEGER CHECK (avatar BETWEEN 1 AND 100),
     collapsed INTEGER NOT NULL DEFAULT 1,
-    enabled INTEGER NOT NULL DEFAULT 1
+    enabled INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    strengths TEXT NOT NULL DEFAULT '[]',
+    taboos TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE chat_groups (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
@@ -154,4 +157,4 @@ CREATE TABLE preferences (
     imported INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO preferences(id) VALUES (1);
-PRAGMA user_version = 17;
+PRAGMA user_version = 18;

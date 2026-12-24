@@ -23,7 +23,9 @@ pub(crate) use changes::{
 };
 pub(crate) use maintenance::WorkbenchLease;
 pub(crate) use mentions::mentions;
-pub(crate) use workspace::{Agent, Workspace, group_members};
+pub(crate) use workspace::{
+    Agent, Workspace, append_trait_summary, group_members, parse_agent_tags,
+};
 
 pub(crate) type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -614,6 +616,9 @@ mod tests {
                     default_model: None,
                     collapsed: false,
                     enabled: true,
+                    position: 0,
+                    strengths: Vec::new(),
+                    taboos: Vec::new(),
                     avatar,
                 };
                 save_agent(tx, None, profile(Some(100)))?;
@@ -1618,4 +1623,5 @@ mod tests {
             })
             .unwrap();
     }
+
 }

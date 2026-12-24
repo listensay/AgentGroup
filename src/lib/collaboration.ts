@@ -54,7 +54,7 @@ export const TASK_STATUS_META: Record<CollaborationTaskStatus, StatusMeta> = {
   interrupted: COLLABORATION_STATUS_META.interrupted,
   retrying: COLLABORATION_STATUS_META.retrying,
   waiting: { label: "等待依赖", variant: "secondary" },
-  queued: { label: "排队中", variant: "outline" },
+  queued: { label: "待执行", variant: "outline" },
   running: { label: "执行中", variant: "blue" },
   completed: { label: "已完成", variant: "green" },
   failed: { label: "执行失败", variant: "destructive" },

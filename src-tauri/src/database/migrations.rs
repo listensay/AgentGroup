@@ -3,7 +3,7 @@ use rusqlite::{Transaction, params};
 use super::{DbResult, mentions::rewrite_draft_mentions};
 use crate::{collaboration, replies, roles, terminal_storage};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 17;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 18;
 
 pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     if version > CURRENT_SCHEMA_VERSION {
@@ -42,6 +42,9 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
     }
     if version < 2 {
         roles::seed_members(tx)?;
+    }
+    if version == 0 {
+        init_agent_positions(tx)?;
     }
     if version > 0 && version < 6 {
         tx.execute_batch(
@@ -268,6 +271,33 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
         tx.execute_batch(
             "UPDATE agents SET collapsed=1;
              PRAGMA user_version = 17;",
+        )?;
+    }
+    if version > 0 && version < 18 {
+        if !has_column(tx, "agents", "position")? {
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN position INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !has_column(tx, "agents", "strengths")? {
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN strengths TEXT NOT NULL DEFAULT '[]';")?;
+        }
+        if !has_column(tx, "agents", "taboos")? {
+            tx.execute_batch("ALTER TABLE agents ADD COLUMN taboos TEXT NOT NULL DEFAULT '[]';")?;
+        }
+        init_agent_positions(tx)?;
+        tx.execute_batch("PRAGMA user_version = 18;")?;
+    }
+    Ok(())
+}
+
+fn init_agent_positions(tx: &Transaction<'_>) -> DbResult<()> {
+    let mut stmt = tx.prepare("SELECT id FROM agents ORDER BY rowid")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for (index, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE agents SET position=? WHERE id=?",
+            params![i64::try_from(index)?, id],
         )?;
     }
     Ok(())

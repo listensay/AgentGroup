@@ -119,9 +119,14 @@ pub(crate) async fn import_workspace(
                     params![name, profile.role, profile.cli, profile.model, profile.avatar, role.id])?;
                 role.id.to_owned()
             } else {
+                let next_position: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM agents",
+                    [],
+                    |r| r.get(0),
+                )?;
                 tx.query_row(
-                    "INSERT INTO agents(name,role,cli,model,avatar) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1)) RETURNING id",
-                    params![name, profile.role, profile.cli, profile.model, profile.avatar], |r| r.get(0),
+                    "INSERT INTO agents(name,role,cli,model,avatar,position) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),?) RETURNING id",
+                    params![name, profile.role, profile.cli, profile.model, profile.avatar, next_position], |r| r.get(0),
                 )?
             };
             agents.insert(id, ImportedMember { id: new_id, name, previous_name: profile.name });

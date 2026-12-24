@@ -6,6 +6,7 @@ import { SearchInput } from "@/components/search-input";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -15,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  agentsByName,
+  agentsInOrder,
   groupWorktreeLabel,
   type AgentCatalog,
   type AgentId,
@@ -26,6 +27,7 @@ import {
   type WorktreeConfig,
 } from "@/lib/chat";
 import { listProjectWorktrees } from "@/lib/workspace";
+import { cn } from "@/lib/utils";
 import { MemberIdentity } from "./identity";
 
 export function usePendingAction() {
@@ -164,7 +166,7 @@ export function AddGroupMembersForm({ group, agents, onAdd, onOpenMembers }: {
   const { busy, run } = usePendingAction();
   const [query, setQuery] = useState("");
   const [members, setMembers] = useState<AgentId[]>([]);
-  const available = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false && !group.members.includes(id));
+  const available = agentsInOrder(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false && !group.members.includes(id));
   const search = query.trim().toLowerCase();
   const matches = available.filter(([, agent]) => agent.name.toLowerCase().includes(search) || agent.role.toLowerCase().includes(search));
   const selected = available.filter(([id]) => members.includes(id)).map(([id]) => id);
@@ -212,7 +214,9 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
 }) {
   const isBotChat = group?.botId != null;
   const formId = useId();
-  const available = agentsByName(agents).filter(([id, agent]) => id !== "assistant" && agent.enabled !== false);
+  const available = agentsInOrder(agents).filter(
+    ([id, agent]) => id !== "assistant" && (agent.enabled !== false || (group != null && group.members.includes(id))),
+  );
   const { busy, run } = usePendingAction();
   const [name, setName] = useState(group?.name ?? "");
   const [topic, setTopic] = useState(group?.topic ?? "");
@@ -352,15 +356,33 @@ export function GroupForm({ group, projectId, agents, roles, onSave, onOpenMembe
       <FieldSet className="min-w-0">
         <FieldLegend variant="label">Bot</FieldLegend>
         <FieldGroup className="max-h-[min(20rem,calc(100dvh-24rem))] gap-1 overflow-y-auto p-0.5">
-          {available.map(([id, agent]) => (
-            <FieldLabel key={id} htmlFor={`${formId}-${id}`} className="flex w-full cursor-pointer items-center gap-3 rounded-nav border border-transparent px-3 py-2 transition-colors hover:bg-interaction-hover/20">
-              <MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} />
-              <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} disabled={busy} className="ml-auto"
-                onCheckedChange={(checked) => setMembers((previous) =>
-                  checked === true ? [...previous, id] : previous.filter((member) => member !== id),
-                )} />
-            </FieldLabel>
-          ))}
+          {available.map(([id, agent]) => {
+            const disabled = agent.enabled === false;
+            return (
+              <FieldLabel
+                key={id}
+                htmlFor={`${formId}-${id}`}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-3 rounded-nav border border-transparent px-3 py-2 transition-colors hover:bg-interaction-hover/20",
+                  disabled && "bg-muted/45 opacity-75",
+                )}
+              >
+                <MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} disabled={disabled} />
+                {disabled && (
+                  <Badge
+                    variant="secondary"
+                    className="shrink-0 border-border/80 bg-muted px-1.5 py-0.5 text-[12px] tracking-normal text-muted-foreground"
+                  >
+                    已停用
+                  </Badge>
+                )}
+                <Checkbox id={`${formId}-${id}`} checked={members.includes(id)} disabled={busy} className="ml-auto"
+                  onCheckedChange={(checked) => setMembers((previous) =>
+                    checked === true ? [...previous, id] : previous.filter((member) => member !== id),
+                  )} />
+              </FieldLabel>
+            );
+          })}
           {!available.length && (
             <Empty className="flex-row justify-between p-0 md:p-0">
               <EmptyDescription>暂无 Bot</EmptyDescription>
