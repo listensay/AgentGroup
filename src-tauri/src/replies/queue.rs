@@ -201,13 +201,12 @@ pub(super) fn claim_with_pending(
                     request.rowid, request.text, j.task, j.session_id, m.id, coalesce(m.author_name, '用户'), a.avatar,
                     j.collaboration_id, j.collaboration_task_id, request.quote_id, m.author_id,
                     j.session_dir, j.session_message_id IS NOT NULL AND j.session_message_id<>request.id,
-                    j.session_id IS NOT NULL OR j.retry_count>0, a.position, a.strengths, a.taboos
+                    j.session_id IS NOT NULL OR j.retry_count>0, a.position, a.taboos
              FROM reply_jobs j JOIN agents a ON a.id=j.agent_id JOIN chat_groups g ON g.id=j.group_id
              JOIN messages m ON m.id=j.message_id JOIN messages request ON request.id=coalesce(m.reply_to,m.id) WHERE j.id=?",
             [id],
             |row| {
-                let strengths_raw: String = row.get(23)?;
-                let taboos_raw: String = row.get(24)?;
+                let taboos_raw: String = row.get(23)?;
                 let agent = Agent {
                     name: row.get(2)?,
                     avatar: row.get(14)?,
@@ -218,7 +217,6 @@ pub(super) fn claim_with_pending(
                     collapsed: false,
                     enabled: true,
                     position: row.get(22)?,
-                    strengths: parse_agent_tags(&strengths_raw),
                     taboos: parse_agent_tags(&taboos_raw),
                 };
                 let group_name: String = row.get(6)?;

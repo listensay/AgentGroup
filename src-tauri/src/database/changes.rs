@@ -184,7 +184,6 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
     }
     let name = agent.name.trim();
     let role = agent.role.trim();
-    let strengths = serde_json::to_string(&normalize_agent_tags(&agent.strengths))?;
     let taboos = serde_json::to_string(&normalize_agent_tags(&agent.taboos))?;
     if let Some(id) = id {
         let old_name: String =
@@ -193,8 +192,8 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
             rewrite_draft_mentions(tx, &id, name)?;
         }
         changed(tx.execute(
-            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1),strengths=?,taboos=? WHERE id=?",
-            params![name, role, agent.cli, agent.model, agent.avatar, strengths, taboos, id],
+            "UPDATE agents SET name=?,role=?,cli=?,model=?,avatar=coalesce(?,avatar,abs(random() % 100)+1),taboos=? WHERE id=?",
+            params![name, role, agent.cli, agent.model, agent.avatar, taboos, id],
         )?)?;
     } else {
         let next_position: i64 = tx.query_row(
@@ -203,8 +202,8 @@ pub(super) fn save_agent(tx: &Transaction<'_>, id: Option<String>, agent: Agent)
             |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO agents(name,role,cli,model,avatar,collapsed,position,strengths,taboos) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),1,?,?,?)",
-            params![name, role, agent.cli, agent.model, agent.avatar, next_position, strengths, taboos],
+            "INSERT INTO agents(name,role,cli,model,avatar,collapsed,position,taboos) VALUES (?,?,?,?,coalesce(?,abs(random() % 100)+1),1,?,?)",
+            params![name, role, agent.cli, agent.model, agent.avatar, next_position, taboos],
         )?;
     }
     Ok(())

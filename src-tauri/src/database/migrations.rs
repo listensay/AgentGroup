@@ -277,9 +277,6 @@ pub(super) fn migrate(tx: &Transaction<'_>, version: u32) -> DbResult<()> {
         if !has_column(tx, "agents", "position")? {
             tx.execute_batch("ALTER TABLE agents ADD COLUMN position INTEGER NOT NULL DEFAULT 0;")?;
         }
-        if !has_column(tx, "agents", "strengths")? {
-            tx.execute_batch("ALTER TABLE agents ADD COLUMN strengths TEXT NOT NULL DEFAULT '[]';")?;
-        }
         if !has_column(tx, "agents", "taboos")? {
             tx.execute_batch("ALTER TABLE agents ADD COLUMN taboos TEXT NOT NULL DEFAULT '[]';")?;
         }

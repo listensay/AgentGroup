@@ -417,7 +417,6 @@ mod tests {
                 collapsed: false,
                 enabled: true,
                 position: 0,
-                strengths: Vec::new(),
                 taboos: Vec::new(),
             };
             let ctx = super::JobContext {
@@ -487,7 +486,6 @@ mod tests {
                 collapsed: false,
                 enabled: true,
                 position: 0,
-                strengths: Vec::new(),
                 taboos: Vec::new(),
             };
             let ctx = super::JobContext {

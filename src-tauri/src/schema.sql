@@ -14,7 +14,6 @@ CREATE TABLE agents (
     collapsed INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
     position INTEGER NOT NULL DEFAULT 0,
-    strengths TEXT NOT NULL DEFAULT '[]',
     taboos TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE chat_groups (

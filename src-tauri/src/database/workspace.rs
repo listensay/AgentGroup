@@ -46,31 +46,21 @@ pub(crate) fn parse_agent_tags(raw: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn append_trait_summary(
-    base: &str,
-    strengths: &[String],
-    taboos: &[String],
-) -> String {
-    let mut parts = Vec::new();
-    if !strengths.is_empty() {
-        parts.push(format!("特长：{}", strengths.join("、")));
-    }
-    if !taboos.is_empty() {
-        parts.push(format!("禁忌：{}", taboos.join("、")));
-    }
-    if parts.is_empty() {
+pub(crate) fn append_taboo_summary(base: &str, taboos: &[String]) -> String {
+    if taboos.is_empty() {
         return base.to_owned();
     }
+    let summary = format!("禁止：{}", taboos.join("、"));
     let base = base.trim();
     if base.is_empty() {
-        return format!("{}。", parts.join("；"));
+        return format!("{summary}。");
     }
     let sep = if base.ends_with(['。', '！', '？', '.', '!', '?']) {
         ""
     } else {
         "。"
     };
-    format!("{base}{sep}{}。", parts.join("；"))
+    format!("{base}{sep}{summary}。")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,8 +80,6 @@ pub(crate) struct Agent {
     pub enabled: bool,
     #[serde(default)]
     pub position: i64,
-    #[serde(default)]
-    pub strengths: Vec<String>,
     #[serde(default)]
     pub taboos: Vec<String>,
 }
@@ -219,11 +207,10 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
     )?;
     let agents = collect_rows(
         tx,
-        "SELECT id,name,role,cli,model,avatar,collapsed,enabled,position,strengths,taboos FROM agents ORDER BY position,rowid",
+        "SELECT id,name,role,cli,model,avatar,collapsed,enabled,position,taboos FROM agents ORDER BY position,rowid",
         [],
         |r| {
-            let strengths_raw: String = r.get(9)?;
-            let taboos_raw: String = r.get(10)?;
+            let taboos_raw: String = r.get(9)?;
             Ok((
                 r.get::<_, String>(0)?,
                 Agent {
@@ -236,7 +223,6 @@ pub(super) fn snapshot_raw(tx: &Transaction<'_>, data_dir: &Path) -> DbResult<Wo
                     collapsed: r.get(6)?,
                     enabled: r.get(7)?,
                     position: r.get(8)?,
-                    strengths: parse_agent_tags(&strengths_raw),
                     taboos: parse_agent_tags(&taboos_raw),
                 },
             ))

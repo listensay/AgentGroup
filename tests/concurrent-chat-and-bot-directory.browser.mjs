@@ -44,7 +44,6 @@ function mockDesktop() {
       avatar: 1,
       cli: "claude",
       position: 0,
-      strengths: ["需求拆分"],
       taboos: ["改业务代码"],
     },
     programmer: {
@@ -53,7 +52,6 @@ function mockDesktop() {
       avatar: 24,
       cli: "codex",
       position: 1,
-      strengths: ["写代码", "排错"],
       taboos: ["生成图片"],
     },
     tester: {
@@ -62,7 +60,6 @@ function mockDesktop() {
       avatar: 31,
       cli: "codex",
       position: 2,
-      strengths: ["回归测试"],
       taboos: [],
     },
   };
@@ -224,7 +221,7 @@ test("无「排队中」/撤回/重写残留，Bot 运行时可直接发消息",
   await page.getByText("@程序 并发再检查一个接口").waitFor();
 });
 
-test("Bot 管理白灰拖拽排序、输入框文件拖拽与特长/禁忌标签功能完好", async (context) => {
+test("Bot 管理白灰拖拽排序、输入框文件拖拽与禁止标签功能完好", async (context) => {
   const server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
   context.after(() => server.close());
   const browser = await chromium.launch();
@@ -262,33 +259,41 @@ test("Bot 管理白灰拖拽排序、输入框文件拖拽与特长/禁忌标签
   });
   await page.waitForFunction(() => document.querySelector('[role="group"][data-slot="popover-anchor"]')?.getAttribute("data-dragging-files") === null);
 
-  // 2) Bot directory strengths/taboos display & white/gray drag-and-drop
+  // 2) Bot directory taboos ("禁止") display & white/gray drag-and-drop
   await page.getByRole("button", { name: "Bot管理", exact: true }).click();
   const firstHandle = page.getByRole("button", { name: "拖动排序 策划" });
   const thirdRow = page.locator('tr[data-agent-id="tester"]');
   await firstHandle.waitFor();
   await thirdRow.waitFor();
 
-  // Verify existing strengths & taboos badges render
+  // Verify column header is "禁止" with no "特长" or "禁忌" residuals
+  await page.getByRole("columnheader", { name: "禁止", exact: true }).waitFor();
+  assert.equal(await page.getByText("特长").count(), 0, "Bot 管理列表不应再出现「特长」");
+  assert.equal(await page.getByText("禁忌").count(), 0, "Bot 管理列表不应再出现「禁忌」");
+
+  // Verify existing taboos badges render
   const plannerRow = page.locator('tr[data-agent-id="planner"]');
-  await plannerRow.getByText("需求拆分", { exact: true }).waitFor();
   await plannerRow.getByText("改业务代码", { exact: true }).waitFor();
 
-  // Edit programmer strengths & taboos and save
+  // Edit programmer taboos ("禁止") and save
   const programmerRow = page.locator('tr[data-agent-id="programmer"]');
+  await programmerRow.getByText("生成图片", { exact: true }).waitFor();
   await programmerRow.getByRole("button", { name: "编辑 程序", exact: true }).click();
-  await page.getByRole("button", { name: "移除特长 排错", exact: true }).click();
-  await page.getByPlaceholder("如：写代码").fill("性能优化");
-  await page.getByPlaceholder("如：写代码").press("Enter");
-  await page.getByPlaceholder("如：生成图片、识别图片").fill("直接部署");
-  await page.getByPlaceholder("如：生成图片、识别图片").press("Enter");
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  assert.equal(await dialog.getByText("特长").count(), 0, "Bot 编辑弹窗不应再出现「特长」");
+  assert.equal(await dialog.getByText("禁忌").count(), 0, "Bot 编辑弹窗不应再出现「禁忌」");
+  await dialog.getByText("禁止", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "移除禁止 生成图片", exact: true }).click();
+  await dialog.getByPlaceholder("如：生成图片、识别图片").fill("直接部署");
+  await dialog.getByPlaceholder("如：生成图片、识别图片").press("Enter");
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await programmerRow.getByText("性能优化", { exact: true }).waitFor();
+  await dialog.waitFor({ state: "hidden" });
   await programmerRow.getByText("直接部署", { exact: true }).waitFor();
-  assert.equal(await programmerRow.getByText("排错", { exact: true }).count(), 0);
+  assert.equal(await programmerRow.getByText("生成图片", { exact: true }).count(), 0);
   const savedAgent = await page.evaluate(() => window.__savedAgent);
-  assert.deepEqual(savedAgent?.profile?.strengths, ["写代码", "性能优化"]);
-  assert.deepEqual(savedAgent?.profile?.taboos, ["生成图片", "直接部署"]);
+  assert.equal("strengths" in (savedAgent?.profile ?? {}), false, "保存的 Bot 数据不应再包含 strengths 字段");
+  assert.deepEqual(savedAgent?.profile?.taboos, ["直接部署"]);
 
   // Drag reorder with neutral white/gray visual styling
   const handleBox = await firstHandle.boundingBox();

@@ -62,7 +62,6 @@ fn claim(tx: &Transaction<'_>) -> DbResult<Option<NamingJob>> {
                     collapsed: false,
                     enabled: true,
                     position: 0,
-                    strengths: Vec::new(),
                     taboos: Vec::new(),
                 },
             })

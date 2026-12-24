@@ -10,7 +10,7 @@ use super::{Job, context, parser::Reply};
 use crate::{
     attachments,
     collaboration,
-    database::{Agent, DbResult, append_trait_summary, parse_agent_tags},
+    database::{Agent, DbResult, append_taboo_summary, parse_agent_tags},
     roles,
 };
 
@@ -143,14 +143,10 @@ pub(super) fn build_base_prompt(
         )
         .expect("writing to String cannot fail");
     }
-    if !agent.strengths.is_empty() {
-        writeln!(prompt, "你的特长：{}。", agent.strengths.join("、"))
-            .expect("writing to String cannot fail");
-    }
     if !agent.taboos.is_empty() {
         writeln!(
             prompt,
-            "你的禁忌：{}。严禁执行禁忌范围内的事项，遇到此类需求请交由合适的成员处理或明确说明无法执行。",
+            "你的禁止事项：{}。严禁执行禁止范围内的事项，遇到此类需求请交由合适的成员处理或明确说明无法执行。",
             agent.taboos.join("、")
         )
         .expect("writing to String cannot fail");
@@ -169,7 +165,7 @@ pub(super) fn load_members_and_targets(
     agent_id: &str,
 ) -> DbResult<(Vec<(String, String)>, String)> {
     let mut member_query = tx.prepare(
-        "SELECT a.id,a.name,a.role,a.strengths,a.taboos FROM group_members m JOIN agents a ON a.id=m.agent_id WHERE m.group_id=? ORDER BY m.position",
+        "SELECT a.id,a.name,a.role,a.taboos FROM group_members m JOIN agents a ON a.id=m.agent_id WHERE m.group_id=? ORDER BY m.position",
     )?;
     let mut recipients = member_query.query([group_id])?;
     let mut members = Vec::new();
@@ -180,12 +176,10 @@ pub(super) fn load_members_and_targets(
         members.push((member_id.clone(), name.clone()));
         if roles::can_assign(agent_id, &member_id) {
             let specialty: String = row.get(2)?;
-            let strengths_raw: String = row.get(3)?;
-            let taboos_raw: String = row.get(4)?;
+            let taboos_raw: String = row.get(3)?;
             let boundary = roles::role(&member_id).map_or(specialty.as_str(), |role| role.boundary);
-            let description = append_trait_summary(
+            let description = append_taboo_summary(
                 boundary,
-                &parse_agent_tags(&strengths_raw),
                 &parse_agent_tags(&taboos_raw),
             );
             writeln!(targets, "@{name}：{description}")?;
@@ -412,7 +406,7 @@ pub(super) fn append_standard_prompt(
                 assigned_names.join("、")
             )?;
         }
-        turn_section.push_str("根据成员职责和本轮交付选择负责人，派发时优先匹配成员特长并避开其禁忌。需要交接、返工或复核时，在回复末尾附加以下 JSON 任务块，recipient 填上方完整名称，每名成员只列一次。正文无需 @。\n```agentgroup-tasks\n[{\"recipient\":\"成员名称\",\"task\":\"具体任务和交付要求\"}]\n```\n");
+        turn_section.push_str("根据成员职责和本轮交付选择负责人，派发时避开成员的禁止事项。需要交接、返工或复核时，在回复末尾附加以下 JSON 任务块，recipient 填上方完整名称，每名成员只列一次。正文无需 @。\n```agentgroup-tasks\n[{\"recipient\":\"成员名称\",\"task\":\"具体任务和交付要求\"}]\n```\n");
         turn_section.push_str("有新问题可交还已完成工作的负责人，处理后需要复核时派回提出问题的成员。不要重复派发相同任务。仅汇报结果时不附任务块。\n");
     }
     job.prompt.push_str(&turn_section);

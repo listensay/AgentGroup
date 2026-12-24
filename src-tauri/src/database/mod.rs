@@ -24,7 +24,7 @@ pub(crate) use changes::{
 pub(crate) use maintenance::WorkbenchLease;
 pub(crate) use mentions::mentions;
 pub(crate) use workspace::{
-    Agent, Workspace, append_trait_summary, group_members, parse_agent_tags,
+    Agent, Workspace, append_taboo_summary, group_members, parse_agent_tags,
 };
 
 pub(crate) type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -617,7 +617,6 @@ mod tests {
                     collapsed: false,
                     enabled: true,
                     position: 0,
-                    strengths: Vec::new(),
                     taboos: Vec::new(),
                     avatar,
                 };

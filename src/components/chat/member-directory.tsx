@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Ban, Check, GripVertical, Pencil, Trash2, X } from "lucide-react";
+import { Ban, GripVertical, Pencil, Trash2, X } from "lucide-react";
 
 import { RefreshIcon } from "@/components/refresh-icon";
 
@@ -75,35 +75,31 @@ function sameIdOrder(left: AgentId[], right: AgentId[]) {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
-function TraitBadge({
-  tone,
+function TabooBadge({
   tag,
   onRemove,
   disabled,
 }: {
-  tone: "strength" | "taboo";
   tag: string;
   onRemove?: () => void;
   disabled?: boolean;
 }) {
-  const isStrength = tone === "strength";
   return (
     <Badge
-      variant={isStrength ? "green" : "outline"}
+      variant="outline"
       className={cn(
-        "max-w-full gap-1 py-0.5",
-        !isStrength && "border-red-200 bg-red-50 text-red-700",
+        "max-w-full gap-1 border-red-200 bg-red-50 py-0.5 text-red-700",
         onRemove && "pr-1",
       )}
-      title={`${isStrength ? "特长" : "禁忌"}：${tag}`}
+      title={`禁止：${tag}`}
     >
-      {isStrength ? <Check aria-hidden="true" /> : <Ban aria-hidden="true" />}
+      <Ban aria-hidden="true" />
       <span className="truncate">{tag}</span>
       {onRemove && (
         <button
           type="button"
           disabled={disabled}
-          aria-label={`移除${isStrength ? "特长" : "禁忌"} ${tag}`}
+          aria-label={`移除禁止 ${tag}`}
           className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-black/10 disabled:pointer-events-none disabled:opacity-50"
           onClick={onRemove}
         >
@@ -118,7 +114,6 @@ function TagField({
   id,
   label,
   placeholder,
-  tone,
   tags,
   inputValue,
   disabled,
@@ -128,7 +123,6 @@ function TagField({
   id: string;
   label: string;
   placeholder: string;
-  tone: "strength" | "taboo";
   tags: string[];
   inputValue: string;
   disabled?: boolean;
@@ -208,8 +202,7 @@ function TagField({
         <div className="flex flex-wrap gap-1.5 pt-1" role="list" aria-label={`${label}列表`}>
           {tags.map((tag) => (
             <div key={tag} role="listitem" className="max-w-full">
-              <TraitBadge
-                tone={tone}
+              <TabooBadge
                 tag={tag}
                 disabled={disabled}
                 onRemove={() => onTagsChange(tags.filter((item) => item !== tag))}
@@ -235,9 +228,7 @@ export function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
   const [name, setName] = useState(profile?.name ?? "");
   const [avatar, setAvatar] = useState(() => profile?.avatar ?? randomAvatar());
   const [role, setRole] = useState(profile?.role ?? "");
-  const [strengths, setStrengths] = useState<string[]>(() => normalizeTags(profile?.strengths ?? []));
   const [taboos, setTaboos] = useState<string[]>(() => normalizeTags(profile?.taboos ?? []));
-  const [strengthInput, setStrengthInput] = useState("");
   const [tabooInput, setTabooInput] = useState("");
   const cliTools = useCliTools();
   const cliEnvironment = useCliEnvironmentContext();
@@ -288,11 +279,8 @@ export function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSave) return;
-    const finalStrengths = normalizeTags([...strengths, ...splitTagInput(strengthInput)]);
     const finalTaboos = normalizeTags([...taboos, ...splitTagInput(tabooInput)]);
-    setStrengths(finalStrengths);
     setTaboos(finalTaboos);
-    setStrengthInput("");
     setTabooInput("");
     void run(() => onSave({
       name: name.trim(),
@@ -300,7 +288,6 @@ export function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
       role: role.trim(),
       cli,
       model: model || undefined,
-      strengths: finalStrengths,
       taboos: finalTaboos,
     }));
   }
@@ -321,21 +308,9 @@ export function MemberForm({ agents, id, preset, onSave }: MemberFormProps) {
       {preset && <div className="grid gap-1 text-body-sm"><strong className="font-medium">{preset.name}职责</strong>
         <p className="leading-relaxed text-muted-foreground">{preset.boundary}</p></div>}
       <TagField
-        id={`${formId}-strengths`}
-        label="特长"
-        placeholder="如：写代码"
-        tone="strength"
-        tags={strengths}
-        inputValue={strengthInput}
-        disabled={busy}
-        onTagsChange={setStrengths}
-        onInputChange={setStrengthInput}
-      />
-      <TagField
         id={`${formId}-taboos`}
-        label="禁忌"
+        label="禁止"
         placeholder="如：生成图片、识别图片"
-        tone="taboo"
         tags={taboos}
         inputValue={tabooInput}
         disabled={busy}
@@ -617,7 +592,7 @@ export function MemberDirectory({
                     <span className="sr-only">排序</span>
                   </TableHead>
                   <TableHead scope="col" className="w-[26%]">Bot</TableHead>
-                  <TableHead scope="col" className="w-[30%]">特长 / 禁忌</TableHead>
+                  <TableHead scope="col" className="w-[30%]">禁止</TableHead>
                   <TableHead scope="col" className="w-[22%]">CLI / 模型</TableHead>
                   <TableHead scope="col" className="w-20">状态</TableHead>
                   <TableHead scope="col" className="w-24 text-right">操作</TableHead>
@@ -626,7 +601,6 @@ export function MemberDirectory({
               <TableBody className={dragState ? "pointer-events-none" : undefined}>
                 {displayEntries.map(([id, agent], index) => {
                   const enabled = agent.enabled !== false;
-                  const strengths = agent.strengths ?? [];
                   const taboos = agent.taboos ?? [];
                   const isDragging = dragState?.draggingId === id;
                   return (
@@ -670,13 +644,10 @@ export function MemberDirectory({
                       <div className="flex items-center gap-2.5 py-2"><MemberIdentity name={agent.name} role={agent.role} avatar={agent.avatar} /></div>
                     </TableHead>
                     <TableCell className="whitespace-normal">
-                      {strengths.length > 0 || taboos.length > 0 ? (
+                      {taboos.length > 0 ? (
                         <div className="flex flex-wrap gap-1.5 py-1.5">
-                          {strengths.map((tag) => (
-                            <TraitBadge key={`s:${tag}`} tone="strength" tag={tag} />
-                          ))}
                           {taboos.map((tag) => (
-                            <TraitBadge key={`t:${tag}`} tone="taboo" tag={tag} />
+                            <TabooBadge key={tag} tag={tag} />
                           ))}
                         </div>
                       ) : (
@@ -752,13 +723,10 @@ export function MemberDirectory({
               </div>
             </div>
             <div className="min-w-0 px-4 py-2">
-              {(draggedAgent.strengths?.length || draggedAgent.taboos?.length) ? (
+              {draggedAgent.taboos?.length ? (
                 <div className="flex flex-wrap gap-1.5 py-1.5">
-                  {(draggedAgent.strengths ?? []).map((tag) => (
-                    <TraitBadge key={`s:${tag}`} tone="strength" tag={tag} />
-                  ))}
-                  {(draggedAgent.taboos ?? []).map((tag) => (
-                    <TraitBadge key={`t:${tag}`} tone="taboo" tag={tag} />
+                  {draggedAgent.taboos.map((tag) => (
+                    <TabooBadge key={tag} tag={tag} />
                   ))}
                 </div>
               ) : (

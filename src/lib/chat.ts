@@ -13,7 +13,6 @@ export interface AgentProfile {
   collapsed?: boolean;
   enabled?: boolean;
   position?: number;
-  strengths?: string[];
   taboos?: string[];
 }
 export type AgentCatalog = Record<AgentId, AgentProfile>;

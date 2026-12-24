@@ -7,7 +7,7 @@ use super::{
     ParticipantInfo, truncate_chars,
 };
 use crate::{
-    database::{DbResult, append_trait_summary, parse_agent_tags},
+    database::{DbResult, append_taboo_summary, parse_agent_tags},
     roles,
     terminal_storage::{self, EncodedTerminalSnapshot},
 };
@@ -140,21 +140,19 @@ fn load_participants(
     participant_ids: &[String],
 ) -> DbResult<Vec<ParticipantInfo>> {
     let mut stmt = tx.prepare(
-        "SELECT a.id, a.name, a.role, a.strengths, a.taboos
+        "SELECT a.id, a.name, a.role, a.taboos
          FROM group_members m JOIN agents a ON a.id=m.agent_id
          WHERE m.group_id=? AND a.id<>'assistant'
          ORDER BY m.position",
     )?;
-    let by_id: HashMap<String, (String, String, Vec<String>, Vec<String>)> = stmt
+    let by_id: HashMap<String, (String, String, Vec<String>)> = stmt
         .query_map([group_id], |row| {
-            let strengths_raw: String = row.get(3)?;
-            let taboos_raw: String = row.get(4)?;
+            let taboos_raw: String = row.get(3)?;
             Ok((
                 row.get::<_, String>(0)?,
                 (
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    parse_agent_tags(&strengths_raw),
                     parse_agent_tags(&taboos_raw),
                 ),
             ))
@@ -163,7 +161,7 @@ fn load_participants(
 
     let mut result = Vec::new();
     for id in participant_ids {
-        let Some((name, role, strengths, taboos)) = by_id.get(id) else {
+        let Some((name, role, taboos)) = by_id.get(id) else {
             continue;
         };
         let base_description = match roles::role(id) {
@@ -173,7 +171,7 @@ fn load_participants(
             Some(preset) => preset.boundary.to_owned(),
             None => role.trim().to_owned(),
         };
-        let description = append_trait_summary(&base_description, strengths, taboos);
+        let description = append_taboo_summary(&base_description, taboos);
         result.push(ParticipantInfo {
             id: id.clone(),
             name: name.clone(),

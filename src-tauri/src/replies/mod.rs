@@ -67,7 +67,6 @@ impl Job {
                 collapsed: self.agent.collapsed,
                 enabled: self.agent.enabled,
                 position: self.agent.position,
-                strengths: self.agent.strengths.clone(),
                 taboos: self.agent.taboos.clone(),
             },
             members: self.members.clone(),
